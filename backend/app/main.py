@@ -29,7 +29,7 @@ from fastapi.responses import StreamingResponse, FileResponse
 from openpyxl import Workbook
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
-from sqlalchemy import or_
+from sqlalchemy import or_, func
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -227,9 +227,23 @@ def list_patients(
 ):
     query = db.query(Patient)
     if search:
-        term = f"%{search.strip()}%"
+        term = search.strip()
+        normalized_phone = "".join(character for character in term if character.isdigit())
+        phone_filter = normalized_phone if normalized_phone else term
+        phone_records = db.query(Patient).filter(Patient.phone.is_not(None)).all()
+        matching_ids = []
+        for patient_record in phone_records:
+            patient_phone = "".join(
+                character for character in (patient_record.phone or "") if character.isdigit()
+            )
+            if patient_phone and patient_phone == phone_filter:
+                matching_ids.append(patient_record.id)
         query = query.filter(
-            or_(Patient.code.ilike(term), Patient.full_name.ilike(term), Patient.phone.ilike(term))
+            or_(
+                func.lower(Patient.code) == term.lower(),
+                func.lower(Patient.full_name) == term.lower(),
+                Patient.id.in_(matching_ids),
+            )
         )
     return query.order_by(Patient.full_name.asc()).offset(offset).limit(limit).all()
 
@@ -310,11 +324,26 @@ def list_suppliers(
 ):
     query = db.query(Supplier)
     if search:
-        term = f"%{search.strip()}%"
+        term = search.strip()
+        normalized_phone = "".join(character for character in term if character.isdigit())
+        phone_filter = normalized_phone if normalized_phone else term
+        phone_matches = db.query(Supplier).filter(
+            or_(Supplier.phone.is_not(None), Supplier.phone_secondary.is_not(None))
+        ).all()
+        matching_ids = []
+        for supplier_record in phone_matches:
+            for phone in (supplier_record.phone, supplier_record.phone_secondary):
+                normalized = "".join(character for character in (phone or "") if character.isdigit())
+                if normalized and normalized == phone_filter:
+                    matching_ids.append(supplier_record.id)
+                    break
         query = query.filter(
-            or_(Supplier.code.ilike(term), Supplier.name.ilike(term),
-                Supplier.phone.ilike(term), Supplier.phone_secondary.ilike(term),
-                Supplier.vat_number.ilike(term))
+            or_(
+                func.lower(Supplier.code) == term.lower(),
+                func.lower(Supplier.name) == term.lower(),
+                func.lower(Supplier.vat_number) == term.lower(),
+                Supplier.id.in_(matching_ids),
+            )
         )
     return query.order_by(Supplier.name.asc()).offset(offset).limit(limit).all()
 

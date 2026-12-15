@@ -28,7 +28,7 @@ def test_patient_crud_and_search():
     assert created.status_code == 201
     patient = created.json()
 
-    listed = client.get("/api/patients", params={"search": "Ayesha"})
+    listed = client.get("/api/patients", params={"search": "Ayesha Khan"})
     assert listed.status_code == 200
     assert any(item["id"] == patient["id"] for item in listed.json())
 
@@ -134,10 +134,14 @@ def test_patient_can_be_found_by_code_phone_or_name():
     assert created.status_code == 201
     patient = created.json()
 
-    for term in (patient["code"], "7788990", "Searchable"):
+    for term in (patient["code"], "966507788990", "Searchable Patient"):
         results = client.get("/api/patients", params={"search": term})
         assert results.status_code == 200
         assert any(item["id"] == patient["id"] for item in results.json())
+
+    partial_match = client.get("/api/patients", params={"search": "Searchable"})
+    assert partial_match.status_code == 200
+    assert all(item["id"] != patient["id"] for item in partial_match.json())
 
     with SessionLocal() as db:
         db.query(Patient).filter(Patient.id == uuid.UUID(patient["id"])).delete()

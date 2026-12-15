@@ -80,3 +80,35 @@ def test_procurement_rejects_unknown_supplier():
         },
     )
     assert response.status_code == 404
+
+
+def test_supplier_profile_code_search_and_exact_match():
+    client = TestClient(app)
+    supplier = client.post(
+        "/api/suppliers",
+        json={
+            "name": "Sama Medical Trading",
+            "phone": "+966-50-3003003",
+            "phone_secondary": "+966-50-4004004",
+            "vat_number": "300123456700003",
+            "representative_name": "Ahmed Ali",
+            "representative_phone": "+966-55-5005005",
+        },
+    )
+    assert supplier.status_code == 201
+    supplier_id = supplier.json()["id"]
+    assert supplier.json()["code"].startswith("SKEM")
+    assert supplier.json()["code"][-3:].isdigit()
+
+    for term in ("Sama Medical Trading", "300123456700003", "966503003003"):
+        result = client.get("/api/suppliers", params={"search": term})
+        assert result.status_code == 200
+        assert any(item["id"] == supplier_id for item in result.json())
+
+    partial_match = client.get("/api/suppliers", params={"search": "Sama Medical"})
+    assert partial_match.status_code == 200
+    assert all(item["id"] != supplier_id for item in partial_match.json())
+
+    with SessionLocal() as db:
+        db.query(Supplier).filter(Supplier.id == uuid.UUID(supplier_id)).delete()
+        db.commit()

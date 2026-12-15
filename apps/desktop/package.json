@@ -5,7 +5,8 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "dist": "electron-builder --win nsis"
+    "build:backend": "powershell -NoProfile -ExecutionPolicy Bypass -File ./build-backend.ps1",
+    "dist": "npm run build:backend && electron-builder --win nsis"
   },
   "build": {
     "appId": "com.skemtrontechnologies.pharmacy",
@@ -15,14 +16,19 @@
       {
         "from": "../web/dist",
         "to": "web/dist"
+      },
+      {
+        "from": "backend-runtime",
+        "to": "backend-runtime"
       }
     ],
     "win": {
+      "icon": "assets/medical-cross.png",
       "target": ["nsis"]
     }
   },
   "devDependencies": {
-    "electron": "45.7.0",
-    "electron-builder": "26.18.0"
+    "electron": "38.2.2",
+    "electron-builder": "26.0.12"
   }
 }

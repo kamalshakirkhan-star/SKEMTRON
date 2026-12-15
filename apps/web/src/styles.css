@@ -876,14 +876,14 @@ input, select, button {
 }
 
 .patient-registration {
-  max-height: 390px;
-  overflow: hidden;
+  max-height: none;
+  overflow: visible;
 }
 
 .patient-directory {
-  min-width: 520px;
+  min-width: 0;
   max-height: calc(100vh - 170px);
-  overflow: hidden;
+  overflow-y: auto;
 }
 
 .patient-directory-head,

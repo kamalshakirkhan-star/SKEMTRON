@@ -13,3 +13,5 @@ data/
 backups/
 test-results/
 playwright-report/
+apps/desktop/backend-build/
+apps/desktop/backend-runtime/

@@ -386,18 +386,25 @@ export default function App() {
       headers: authHeaders(),
       body: JSON.stringify({ ...supplierForm, phone: supplierForm.phone || null }),
     });
-    setMessage(response.ok ? "Supplier registered" : "Unable to register supplier");
-    if (response.ok) {
-      setSupplierForm({
-        name: "",
-        phone: "",
-        phone_secondary: "",
-        vat_number: "",
-        representative_name: "",
-        representative_phone: "",
-      });
-      await load();
+    if (!response.ok) {
+      const error = await response.json().catch(() => null);
+      const detail = Array.isArray(error?.detail)
+        ? error.detail.map((item: { msg?: string }) => item.msg).filter(Boolean).join(", ")
+        : error?.detail;
+      setMessage(detail || "Unable to register supplier");
+      return;
     }
+    const created = await response.json();
+    setMessage(`Supplier registered successfully with code ${created.code}`);
+    setSupplierForm({
+      name: "",
+      phone: "",
+      phone_secondary: "",
+      vat_number: "",
+      representative_name: "",
+      representative_phone: "",
+    });
+    await load();
   };
 
   const runOcr = async (file: File) => {

@@ -10,7 +10,7 @@ and a responsive React shell. Medicine inventory and stock management are intent
 ## Requirements
 
 - Windows 10 or later
-- Python 3.12
+- Python 3.12 (development and packaging only)
 - Node.js 24 LTS or later
 - Git
 
@@ -51,6 +51,11 @@ cd ..\desktop
 npm install
 npm run dist
 ```
+
+The Windows desktop build packages its own backend runtime. The first
+`npm run dist` creates a Python 3.12 build environment and installs the
+dependencies listed in `backend\build-requirements.txt`; installed users do not
+need Python or an internet connection to run the application.
 
 ## Production configuration
 
