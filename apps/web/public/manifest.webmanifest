@@ -1,0 +1,9 @@
+{
+  "name": "SKEMTRON Pharmacy Management System",
+  "short_name": "SKEMTRON",
+  "description": "Offline-first pharmacy financial and management system",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#eff5f2",
+  "theme_color": "#12372a"
+}

@@ -1,0 +1,1825 @@
+from pathlib import Path
+from datetime import datetime, timezone
+from io import BytesIO
+import hashlib
+import json
+from datetime import timedelta
+import jwt
+import os
+import shutil
+import tempfile
+import sqlite3
+import secrets
+import pytesseract
+import uuid
+import gc
+import httpx
+import re
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+from cryptography.hazmat.primitives import hashes
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError
+
+from fastapi import Depends, FastAPI, HTTPException, Query, status, UploadFile, File, Header
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse, FileResponse
+from openpyxl import Workbook
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfgen import canvas
+from sqlalchemy import or_
+from sqlalchemy.orm import Session
+
+from app.config import settings
+from app.database import Base, engine, get_db, SessionLocal
+from app.models import (
+    Account,
+    CardTransaction,
+    CashSession,
+    SmsCampaign,
+    SmsMessage,
+    SyncOperation,
+    SyncSchedule,
+    User,
+    Role,
+    UserRole,
+    JournalEntry,
+    JournalLine,
+    Patient,
+    PurchaseInvoice,
+    PurchaseInvoiceLine,
+    Sale,
+    SaleLine,
+    Supplier,
+    SupplierPayment,
+)
+from app.schemas import (
+    HealthResponse,
+    PatientCreate,
+    PatientResponse,
+    PatientUpdate,
+    PurchaseInvoiceCreate,
+    PurchaseInvoiceResponse,
+    SaleCreate,
+    SaleResponse,
+    AccountCreate,
+    AccountResponse,
+    CashCloseCreate,
+    CashCloseResponse,
+    SmsCampaignCreate,
+    SmsCampaignResponse,
+    SyncOperationCreate,
+    SyncOperationResponse,
+    RegisterUserCreate,
+    LoginCreate,
+    LoginResponse,
+    JournalEntryCreate,
+    JournalEntryResponse,
+    SupplierCreate,
+    SupplierResponse,
+    SupplierPaymentCreate,
+    SupplierPaymentResponse,
+)
+
+
+Path("data").mkdir(parents=True, exist_ok=True)
+Base.metadata.create_all(bind=engine)
+
+app = FastAPI(
+    title=settings.app_name,
+    version="0.1.0",
+    docs_url="/docs",
+    redoc_url="/redoc",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        *settings.cors_origins,
+        "http://127.0.0.1:4174",
+        "http://localhost:4174",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def require_roles(*required_roles: str):
+    def dependency(
+        authorization: str = Header(default="", alias="Authorization"),
+        db: Session = Depends(get_db),
+    ):
+        if settings.environment == "local" and not authorization:
+            return None
+        if not authorization.startswith("Bearer "):
+            raise HTTPException(status_code=401, detail="Bearer authentication required")
+        token = authorization.removeprefix("Bearer ").strip()
+        try:
+            claims = jwt.decode(token, settings.auth_secret, algorithms=["HS256"])
+            user = db.get(User, uuid.UUID(claims["sub"]))
+        except (jwt.PyJWTError, KeyError, ValueError) as exc:
+            raise HTTPException(status_code=401, detail="Invalid or expired token") from exc
+        if not user or not user.is_active:
+            raise HTTPException(status_code=401, detail="Invalid or inactive user")
+        role_names = (
+            db.query(Role.name)
+            .join(UserRole, UserRole.role_id == Role.id)
+            .filter(UserRole.user_id == user.id)
+            .all()
+        )
+        granted = {row[0] for row in role_names}
+        if settings.environment == "local" and len(db.query(User).all()) == 1:
+            owner_role = db.query(Role).filter(Role.name == "Owner / Administrator").first()
+            if not owner_role:
+                owner_role = Role(
+                    name="Owner / Administrator",
+                    description="Full administrative access",
+                )
+                db.add(owner_role)
+                db.flush()
+            existing_assignment = db.query(UserRole).filter(
+                UserRole.user_id == user.id,
+                UserRole.role_id == owner_role.id,
+            ).first()
+            if not existing_assignment:
+                db.add(UserRole(user_id=user.id, role_id=owner_role.id))
+                db.commit()
+            granted.add("Owner / Administrator")
+        if "Owner / Administrator" not in granted and not granted.intersection(required_roles):
+            raise HTTPException(status_code=403, detail="Insufficient role permissions")
+        return user
+
+    return dependency
+
+
+@app.get("/api/health", response_model=HealthResponse)
+def health(db: Session = Depends(get_db)):
+    db.execute(__import__("sqlalchemy").text("SELECT 1"))
+    return HealthResponse(
+        status="ok",
+        application=settings.app_name,
+        environment=settings.environment,
+    )
+
+
+@app.post("/api/patients", response_model=PatientResponse, status_code=status.HTTP_201_CREATED)
+def create_patient(
+    payload: PatientCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist")),
+):
+    full_name = payload.full_name.strip()
+    name_parts = full_name.split()
+    if len(name_parts) < 2:
+        raise HTTPException(
+            status_code=422,
+            detail="Enter a full name with both first name and last name",
+        )
+
+    normalized_phone = "".join(character for character in (payload.phone or "") if character.isdigit())
+    if normalized_phone:
+        phone_matches = db.query(Patient).filter(Patient.phone.is_not(None)).all()
+        for patient_record in phone_matches:
+            existing_phone = "".join(
+                character for character in (patient_record.phone or "") if character.isdigit()
+            )
+            if existing_phone and existing_phone == normalized_phone:
+                raise HTTPException(
+                    status_code=409,
+                    detail="A patient is already registered with this mobile number",
+                )
+
+    existing_codes = db.query(Patient.code).all()
+    used_numbers: set[int] = set()
+    for (existing_code,) in existing_codes:
+        if existing_code:
+            suffix = existing_code[-3:]
+            if suffix.isdigit():
+                used_numbers.add(int(suffix))
+
+    sequence = 0
+    while sequence in used_numbers:
+        sequence += 1
+
+    first_initial = name_parts[0][0].upper()
+    last_initial = name_parts[-1][0].upper()
+    prefix = f"{first_initial}{last_initial}"
+
+    patient = Patient(**payload.model_dump(exclude={"code"}))
+    patient.code = f"{prefix}{sequence:03d}"
+    patient.full_name = full_name
+    patient.phone = payload.phone.strip() if payload.phone else None
+    db.add(patient)
+    db.commit()
+    db.refresh(patient)
+    return patient
+
+
+@app.get("/api/patients", response_model=list[PatientResponse])
+def list_patients(
+    search: str | None = Query(default=None, max_length=200),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+):
+    query = db.query(Patient)
+    if search:
+        term = f"%{search.strip()}%"
+        query = query.filter(
+            or_(Patient.code.ilike(term), Patient.full_name.ilike(term), Patient.phone.ilike(term))
+        )
+    return query.order_by(Patient.full_name.asc()).offset(offset).limit(limit).all()
+
+
+@app.get("/api/patients/{patient_id}", response_model=PatientResponse)
+def get_patient(patient_id: str, db: Session = Depends(get_db)):
+    import uuid
+
+    try:
+        parsed_id = uuid.UUID(patient_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Patient not found") from exc
+
+    patient = db.get(Patient, parsed_id)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient not found")
+    return patient
+
+
+@app.patch("/api/patients/{patient_id}", response_model=PatientResponse)
+def update_patient(patient_id: str, payload: PatientUpdate, db: Session = Depends(get_db)):
+    import uuid
+
+    try:
+        parsed_id = uuid.UUID(patient_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Patient not found") from exc
+
+    patient = db.get(Patient, parsed_id)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient not found")
+
+    changes = payload.model_dump(exclude_unset=True)
+    if "full_name" in changes:
+        changes["full_name"] = changes["full_name"].strip()
+    for field, value in changes.items():
+        setattr(patient, field, value)
+
+    db.commit()
+    db.refresh(patient)
+    return patient
+
+
+@app.post("/api/suppliers", response_model=SupplierResponse, status_code=status.HTTP_201_CREATED)
+def create_supplier(
+    payload: SupplierCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager")),
+):
+    existing = db.query(Supplier).filter(Supplier.name.ilike(payload.name.strip())).first()
+    if existing:
+        raise HTTPException(status_code=409, detail="A supplier with this name already exists")
+
+    existing_codes = db.query(Supplier.code).all()
+    used_numbers = set()
+    for (existing_code,) in existing_codes:
+        if existing_code and existing_code[-3:].isdigit():
+            used_numbers.add(int(existing_code[-3:]))
+    sequence = 0
+    while sequence in used_numbers:
+        sequence += 1
+
+    supplier = Supplier(**payload.model_dump(exclude={"code"}))
+    supplier.code = f"SKEM{sequence:03d}"
+    supplier.name = payload.name.strip()
+    db.add(supplier)
+    db.commit()
+    db.refresh(supplier)
+    return supplier
+
+
+@app.get("/api/suppliers", response_model=list[SupplierResponse])
+def list_suppliers(
+    search: str | None = Query(default=None, max_length=200),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+):
+    query = db.query(Supplier)
+    if search:
+        term = f"%{search.strip()}%"
+        query = query.filter(
+            or_(Supplier.code.ilike(term), Supplier.name.ilike(term),
+                Supplier.phone.ilike(term), Supplier.phone_secondary.ilike(term),
+                Supplier.vat_number.ilike(term))
+        )
+    return query.order_by(Supplier.name.asc()).offset(offset).limit(limit).all()
+
+
+@app.post("/api/supplier-payments", response_model=SupplierPaymentResponse, status_code=status.HTTP_201_CREATED)
+def create_supplier_payment(payload: SupplierPaymentCreate, db: Session = Depends(get_db)):
+    if not db.get(Supplier, payload.supplier_id):
+        raise HTTPException(status_code=404, detail="Supplier not found")
+    payment = SupplierPayment(**payload.model_dump())
+    db.add(payment)
+    db.commit()
+    db.refresh(payment)
+    return payment
+
+
+@app.get("/api/supplier-payments")
+def list_supplier_payments(
+    supplier_id: str | None = None,
+    db: Session = Depends(get_db),
+):
+    import uuid
+    query = db.query(SupplierPayment)
+    if supplier_id:
+        try:
+            parsed_id = uuid.UUID(supplier_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail="Supplier not found") from exc
+        query = query.filter(SupplierPayment.supplier_id == parsed_id)
+
+    payments = query.order_by(SupplierPayment.payment_date.desc(), SupplierPayment.created_at.desc()).all()
+    suppliers = {supplier.id: supplier for supplier in db.query(Supplier).all()}
+    total_paid = sum(payment.amount_paid_minor for payment in payments)
+    total_outstanding = sum(payment.outstanding_minor for payment in payments)
+    return {
+        "totals": {
+            "paid_minor": total_paid,
+            "outstanding_minor": total_outstanding,
+        },
+        "suppliers": [
+            {
+                "supplier_id": str(payment.supplier_id),
+                "supplier_name": suppliers[payment.supplier_id].name if payment.supplier_id in suppliers else "",
+                "supplier_code": suppliers[payment.supplier_id].code if payment.supplier_id in suppliers else "",
+                "payment_invoice_number": payment.payment_invoice_number,
+                "stock_invoice_number": payment.stock_invoice_number,
+                "amount_paid_minor": payment.amount_paid_minor,
+                "outstanding_minor": payment.outstanding_minor,
+                "payment_date": payment.payment_date.isoformat(),
+                "created_at": payment.created_at.isoformat(),
+            }
+            for payment in payments
+        ],
+    }
+
+
+@app.post(
+    "/api/purchase-invoices",
+    response_model=PurchaseInvoiceResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_purchase_invoice(
+    payload: PurchaseInvoiceCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Accountant", "Manager")),
+):
+    supplier = db.get(Supplier, payload.supplier_id)
+    if not supplier:
+        raise HTTPException(status_code=404, detail="Supplier not found")
+
+    duplicate = (
+        db.query(PurchaseInvoice)
+        .filter(
+            PurchaseInvoice.supplier_id == payload.supplier_id,
+            PurchaseInvoice.invoice_number == payload.invoice_number.strip(),
+        )
+        .first()
+    )
+    if duplicate:
+        raise HTTPException(status_code=409, detail="This supplier invoice number already exists")
+
+    subtotal_minor = sum(
+        line.quantity * line.unit_price_minor for line in payload.lines
+    )
+    tax_minor = sum(line.tax_minor for line in payload.lines)
+
+    invoice = PurchaseInvoice(
+        supplier_id=payload.supplier_id,
+        invoice_number=payload.invoice_number.strip(),
+        invoice_date=payload.invoice_date,
+        due_date=payload.due_date,
+        currency=payload.currency.upper(),
+        subtotal_minor=subtotal_minor,
+        tax_minor=tax_minor,
+        total_minor=subtotal_minor + tax_minor,
+        status="posted",
+        posted_at=datetime.now(timezone.utc),
+    )
+    db.add(invoice)
+    db.flush()
+
+    for line in payload.lines:
+        db.add(
+            PurchaseInvoiceLine(
+                purchase_invoice_id=invoice.id,
+                description=line.description.strip(),
+                quantity=line.quantity,
+                unit_price_minor=line.unit_price_minor,
+                tax_minor=line.tax_minor,
+                line_total_minor=(line.quantity * line.unit_price_minor) + line.tax_minor,
+            )
+        )
+
+    db.commit()
+    db.refresh(invoice)
+    return invoice
+
+
+@app.get("/api/purchase-invoices", response_model=list[PurchaseInvoiceResponse])
+def list_purchase_invoices(
+    supplier_id: str | None = None,
+    db: Session = Depends(get_db),
+):
+    import uuid
+
+    query = db.query(PurchaseInvoice)
+    if supplier_id:
+        try:
+            parsed_supplier_id = uuid.UUID(supplier_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail="Supplier not found") from exc
+        query = query.filter(PurchaseInvoice.supplier_id == parsed_supplier_id)
+    return query.order_by(PurchaseInvoice.invoice_date.desc()).all()
+
+
+@app.post("/api/sales", response_model=SaleResponse, status_code=status.HTTP_201_CREATED)
+def create_sale(
+    payload: SaleCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Cashier", "Manager")),
+):
+    if payload.patient_id is not None and not db.get(Patient, payload.patient_id):
+        raise HTTPException(status_code=404, detail="Patient not found")
+
+    if db.query(Sale).filter(Sale.receipt_number == payload.receipt_number.strip()).first():
+        raise HTTPException(status_code=409, detail="This receipt number already exists")
+
+    subtotal_minor = sum(line.quantity * line.unit_price_minor for line in payload.lines)
+    tax_minor = sum(line.tax_minor for line in payload.lines)
+    total_minor = subtotal_minor + tax_minor
+
+    if payload.payment_method != "credit" and payload.amount_paid_minor < total_minor:
+        raise HTTPException(
+            status_code=422,
+            detail="Amount paid is less than the total sale amount",
+        )
+
+    change_minor = max(payload.amount_paid_minor - total_minor, 0)
+    sale = Sale(
+        patient_id=payload.patient_id,
+        receipt_number=payload.receipt_number.strip(),
+        currency=payload.currency.upper(),
+        payment_method=payload.payment_method,
+        subtotal_minor=subtotal_minor,
+        tax_minor=tax_minor,
+        total_minor=total_minor,
+        amount_paid_minor=payload.amount_paid_minor,
+        change_minor=change_minor,
+        status="posted",
+        posted_at=datetime.now(timezone.utc),
+    )
+    db.add(sale)
+    db.flush()
+
+    for line in payload.lines:
+        db.add(
+            SaleLine(
+                sale_id=sale.id,
+                description=line.description.strip(),
+                quantity=line.quantity,
+                unit_price_minor=line.unit_price_minor,
+                tax_minor=line.tax_minor,
+                line_total_minor=(line.quantity * line.unit_price_minor) + line.tax_minor,
+            )
+        )
+
+    db.commit()
+    db.refresh(sale)
+    return sale
+
+
+@app.get("/api/sales", response_model=list[SaleResponse])
+def list_sales(
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db),
+):
+    return db.query(Sale).order_by(Sale.posted_at.desc()).limit(limit).all()
+
+
+@app.post("/api/accounts", response_model=AccountResponse, status_code=status.HTTP_201_CREATED)
+def create_account(
+    payload: AccountCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Accountant")),
+):
+    existing = db.query(Account).filter(Account.code == payload.code.strip()).first()
+    if existing:
+        raise HTTPException(status_code=409, detail="An account with this code already exists")
+
+    account = Account(
+        code=payload.code.strip(),
+        name=payload.name.strip(),
+        account_type=payload.account_type,
+        is_active=True,
+    )
+    db.add(account)
+    db.commit()
+    db.refresh(account)
+    return account
+
+
+@app.get("/api/accounts", response_model=list[AccountResponse])
+def list_accounts(db: Session = Depends(get_db)):
+    return db.query(Account).filter(Account.is_active.is_(True)).order_by(Account.code.asc()).all()
+
+
+@app.post(
+    "/api/journal-entries",
+    response_model=JournalEntryResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_journal_entry(
+    payload: JournalEntryCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Accountant")),
+):
+    if db.query(JournalEntry).filter(JournalEntry.entry_number == payload.entry_number.strip()).first():
+        raise HTTPException(status_code=409, detail="This journal entry number already exists")
+
+    debit_total = sum(line.debit_minor for line in payload.lines)
+    credit_total = sum(line.credit_minor for line in payload.lines)
+    if debit_total != credit_total:
+        raise HTTPException(
+            status_code=422,
+            detail="Journal entry is unbalanced: debits must equal credits",
+        )
+    if debit_total == 0:
+        raise HTTPException(status_code=422, detail="Journal entry cannot have a zero total")
+
+    for line in payload.lines:
+        account = db.get(Account, line.account_id)
+        if not account or not account.is_active:
+            raise HTTPException(status_code=404, detail="Account not found or inactive")
+
+    entry = JournalEntry(
+        entry_number=payload.entry_number.strip(),
+        description=payload.description.strip(),
+        entry_date=payload.entry_date,
+        status="posted",
+        posted_at=datetime.now(timezone.utc),
+    )
+    db.add(entry)
+    db.flush()
+
+    for line in payload.lines:
+        db.add(
+            JournalLine(
+                journal_entry_id=entry.id,
+                account_id=line.account_id,
+                debit_minor=line.debit_minor,
+                credit_minor=line.credit_minor,
+            )
+        )
+
+    db.commit()
+    db.refresh(entry)
+    return entry
+
+
+@app.get("/api/journal-entries", response_model=list[JournalEntryResponse])
+def list_journal_entries(
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db),
+):
+    return db.query(JournalEntry).order_by(JournalEntry.entry_date.desc()).limit(limit).all()
+
+
+@app.post("/api/cash-close", response_model=CashCloseResponse, status_code=status.HTTP_201_CREATED)
+def close_cash_session(
+    payload: CashCloseCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Cashier", "Accountant")),
+):
+    variance = payload.counted_cash_minor - payload.expected_cash_minor
+    close = CashSession(
+        session_date=payload.session_date,
+        opening_cash_minor=payload.opening_cash_minor,
+        expected_cash_minor=payload.expected_cash_minor,
+        counted_cash_minor=payload.counted_cash_minor,
+        variance_minor=variance,
+        status="balanced" if variance == 0 else "variance",
+    )
+    db.add(close)
+    db.commit()
+    db.refresh(close)
+    return close
+
+
+@app.get("/api/cash-close", response_model=list[CashCloseResponse])
+def list_cash_sessions(db: Session = Depends(get_db)):
+    return db.query(CashSession).order_by(CashSession.session_date.desc()).all()
+
+
+@app.post("/api/sms-campaigns", response_model=SmsCampaignResponse, status_code=status.HTTP_201_CREATED)
+def create_sms_campaign(payload: SmsCampaignCreate, db: Session = Depends(get_db)):
+    import json
+
+    campaign = SmsCampaign(
+        name=payload.name.strip(),
+        pharmacy_name=payload.pharmacy_name.strip(),
+        status="draft",
+        templates_json=json.dumps(payload.templates, ensure_ascii=False),
+    )
+    db.add(campaign)
+    db.commit()
+    db.refresh(campaign)
+    return campaign
+
+
+SMS_TEMPLATES = {
+    "African": "Thank you for choosing {pharmacy}. We look forward to serving you again.",
+    "English": "Thank you for choosing {pharmacy}. We look forward to serving you again.",
+    "Urdu": "{pharmacy} کو منتخب کرنے کا شکریہ۔ ہم آپ کی دوبارہ خدمت کرنے کے منتظر ہیں۔",
+    "Bengali": "SKEMTRON Pharmacy-কে বেছে নেওয়ার জন্য ধন্যবাদ। पेशादার خدماتের জন্য আমাদের দেখুন।",
+    "Arabic": "شكراً لاختيارك {pharmacy}. نتطلع إلى خدمتك مجدداً.",
+    "Hindi": "{pharmacy} चुनने के लिए धन्यवाद। हम आपकी फिर से सेवा करने के लिए उत्साहित हैं।",
+}
+
+
+def render_sms_template(template: str, pharmacy_name: str) -> str:
+    return template.replace("{pharmacy}", pharmacy_name).replace(
+        "SKEMTRON Pharmacy",
+        pharmacy_name,
+    ).strip()
+
+
+@app.post("/api/sms-campaigns/{campaign_id}/prepare")
+def prepare_sms_campaign(campaign_id: str, db: Session = Depends(get_db)):
+    import uuid
+    import json
+
+    try:
+        parsed_id = uuid.UUID(campaign_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Campaign not found") from exc
+
+    campaign = db.get(SmsCampaign, parsed_id)
+    if not campaign:
+        raise HTTPException(status_code=404, detail="Campaign not found")
+
+    eligible = db.query(Patient).filter(
+        Patient.marketing_consent.is_(True),
+        Patient.phone.is_not(None),
+        Patient.marketing_unsubscribed.is_(False),
+    ).all()
+    try:
+        templates = json.loads(campaign.templates_json or "{}")
+    except json.JSONDecodeError:
+        templates = {}
+    created = 0
+    for patient in eligible:
+        if db.query(SmsMessage).filter(
+            SmsMessage.campaign_id == campaign.id,
+            SmsMessage.patient_id == patient.id,
+        ).first():
+            continue
+        db.add(
+            SmsMessage(
+                campaign_id=campaign.id,
+                patient_id=patient.id,
+                language=patient.primary_language,
+                body=(
+                    render_sms_template(
+                        templates.get(
+                        patient.primary_language,
+                        SMS_TEMPLATES.get(patient.primary_language, SMS_TEMPLATES["English"]),
+                        ),
+                        campaign.pharmacy_name,
+                    )
+                ),
+                status="pending",
+            )
+        )
+        created += 1
+
+    campaign.status = "prepared"
+    db.commit()
+    return {"campaign_id": str(campaign.id), "messages_prepared": created}
+
+
+@app.get("/api/sms-campaigns")
+def list_sms_campaigns(db: Session = Depends(get_db)):
+    campaigns = db.query(SmsCampaign).order_by(SmsCampaign.created_at.desc()).all()
+    return [
+        {
+            "id": str(campaign.id),
+            "name": campaign.name,
+            "pharmacy_name": campaign.pharmacy_name,
+            "status": campaign.status,
+        }
+        for campaign in campaigns
+    ]
+
+
+@app.get("/api/sms-campaigns/{campaign_id}/preview")
+def preview_sms_campaign(campaign_id: str, db: Session = Depends(get_db)):
+    import json
+    import uuid
+
+    try:
+        parsed_id = uuid.UUID(campaign_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Campaign not found") from exc
+
+    campaign = db.get(SmsCampaign, parsed_id)
+    if not campaign:
+        raise HTTPException(status_code=404, detail="Campaign not found")
+
+    try:
+        templates = json.loads(campaign.templates_json or "{}")
+    except json.JSONDecodeError:
+        templates = {}
+
+    eligible = db.query(Patient).filter(
+        Patient.marketing_consent.is_(True),
+        Patient.marketing_unsubscribed.is_(False),
+        Patient.phone.is_not(None),
+    ).all()
+    by_language: dict[str, int] = {}
+    previews: list[dict] = []
+    for patient in eligible:
+        language = patient.primary_language
+        by_language[language] = by_language.get(language, 0) + 1
+        previews.append({
+            "patient_id": str(patient.id),
+            "patient_name": patient.full_name,
+            "language": language,
+            "message": (
+                render_sms_template(
+                    templates.get(
+                        language,
+                        SMS_TEMPLATES.get(language, SMS_TEMPLATES["English"]),
+                    ),
+                    campaign.pharmacy_name,
+                )
+            ),
+        })
+
+    return {
+        "campaign_id": str(campaign.id),
+        "pharmacy_name": campaign.pharmacy_name,
+        "campaign_name": campaign.name,
+        "pharmacy_name": campaign.pharmacy_name,
+        "recipient_count": len(previews),
+        "language_counts": by_language,
+        "estimated_cost_minor": len(previews) * 100,
+        "previews": previews[:100],
+    }
+
+
+@app.get("/api/sms-campaigns/{campaign_id}/report")
+def sms_campaign_report(campaign_id: str, db: Session = Depends(get_db)):
+    import uuid
+
+    try:
+        parsed_id = uuid.UUID(campaign_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Campaign not found") from exc
+
+    campaign = db.get(SmsCampaign, parsed_id)
+    if not campaign:
+        raise HTTPException(status_code=404, detail="Campaign not found")
+
+    messages = db.query(SmsMessage).filter(SmsMessage.campaign_id == campaign.id).all()
+    statuses: dict[str, int] = {}
+    details = []
+    for message in messages:
+        statuses[message.status] = statuses.get(message.status, 0) + 1
+        patient = db.get(Patient, message.patient_id)
+        details.append({
+            "patient_id": str(message.patient_id),
+            "patient_name": patient.full_name if patient else "",
+            "language": message.language,
+            "status": message.status,
+            "provider_message_id": message.provider_message_id,
+            "error": message.error_message,
+        })
+    return {
+        "campaign_id": str(campaign.id),
+        "campaign_name": campaign.name,
+        "status": campaign.status,
+        "statuses": statuses,
+        "messages": details,
+    }
+
+
+@app.post("/api/patients/{patient_id}/unsubscribe")
+def unsubscribe_patient(patient_id: str, db: Session = Depends(get_db)):
+    import uuid
+
+    try:
+        parsed_id = uuid.UUID(patient_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Patient not found") from exc
+
+    patient = db.get(Patient, parsed_id)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient not found")
+    patient.marketing_unsubscribed = True
+    db.commit()
+    return {"patient_id": str(patient.id), "marketing_unsubscribed": True}
+
+
+@app.post("/api/sms-campaigns/{campaign_id}/send")
+def send_sms_campaign(
+    campaign_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager")),
+):
+    if not settings.sms_gateway_url or not settings.sms_gateway_api_key:
+        raise HTTPException(
+            status_code=503,
+            detail="SMS gateway is not configured",
+        )
+
+    try:
+        parsed_id = uuid.UUID(campaign_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Campaign not found") from exc
+
+    campaign = db.get(SmsCampaign, parsed_id)
+    if not campaign:
+        raise HTTPException(status_code=404, detail="Campaign not found")
+
+    pending = db.query(SmsMessage).filter(
+        SmsMessage.campaign_id == campaign.id,
+        SmsMessage.status == "pending",
+    ).all()
+    sent = 0
+    failed = 0
+
+    with httpx.Client(timeout=15.0) as client:
+        for message in pending:
+            patient = db.get(Patient, message.patient_id)
+            if not patient or not patient.phone or not patient.marketing_consent or patient.marketing_unsubscribed:
+                message.status = "skipped"
+                continue
+            try:
+                response = client.post(
+                    settings.sms_gateway_url,
+                    headers={
+                        "Authorization": f"Bearer {settings.sms_gateway_api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "to": patient.phone,
+                        "body": message.body,
+                        "language": message.language,
+                        "campaign_id": str(campaign.id),
+                        "message_id": str(message.id),
+                    },
+                )
+                response.raise_for_status()
+                message.status = "sent"
+                try:
+                    response_data = response.json()
+                    message.provider_message_id = str(
+                        response_data.get("message_id")
+                        or response_data.get("id")
+                        or ""
+                    ) or None
+                except Exception:
+                    message.provider_message_id = None
+                sent += 1
+            except httpx.HTTPError as exc:
+                message.status = "failed"
+                message.error_message = str(exc)[:500]
+                failed += 1
+
+    campaign.status = "completed" if failed == 0 else "completed_with_errors"
+    db.commit()
+    return {
+        "campaign_id": str(campaign.id),
+        "sent": sent,
+        "failed": failed,
+        "sent_by": user.username,
+    }
+
+
+@app.get("/api/reports/sales.xlsx")
+def sales_excel(db: Session = Depends(get_db)):
+    sales = db.query(Sale).order_by(Sale.posted_at.desc()).all()
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Sales"
+    sheet.append(["Receipt", "Payment", "Subtotal", "Tax", "Total", "Paid", "Change", "Status"])
+    for sale in sales:
+        sheet.append([
+            sale.receipt_number,
+            sale.payment_method,
+            sale.subtotal_minor,
+            sale.tax_minor,
+            sale.total_minor,
+            sale.amount_paid_minor,
+            sale.change_minor,
+            sale.status,
+        ])
+
+    output = BytesIO()
+    workbook.save(output)
+    output.seek(0)
+    return StreamingResponse(
+        output,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=skemtron-sales.xlsx"},
+    )
+
+
+@app.get("/api/reports/sales.pdf")
+def sales_pdf(db: Session = Depends(get_db)):
+    sales = db.query(Sale).order_by(Sale.posted_at.desc()).all()
+    output = BytesIO()
+    pdf = canvas.Canvas(output, pagesize=A4)
+    pdf.setTitle("SKEMTRON Sales Report")
+    pdf.drawString(40, 820, "SKEMTRON TECHNOLOGIES")
+    pdf.drawString(40, 800, "Sales Report")
+    y = 770
+    for sale in sales[:40]:
+        pdf.drawString(
+            40,
+            y,
+            f"{sale.receipt_number} | {sale.payment_method} | Total {sale.total_minor} | {sale.status}",
+        )
+        y -= 22
+    pdf.save()
+    output.seek(0)
+    return StreamingResponse(
+        output,
+        media_type="application/pdf",
+        headers={"Content-Disposition": "attachment; filename=skemtron-sales.pdf"},
+    )
+
+
+def excel_report(title: str, headers: list[str], rows: list[list[object]], filename: str):
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = title[:31]
+    sheet.append(["SKEMTRON TECHNOLOGIES", title])
+    sheet.append(headers)
+    for row in rows:
+        sheet.append(row)
+    output = BytesIO()
+    workbook.save(output)
+    output.seek(0)
+    return StreamingResponse(
+        output,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
+    )
+
+
+def pdf_report(title: str, rows: list[str], filename: str):
+    output = BytesIO()
+    pdf = canvas.Canvas(output, pagesize=A4)
+    pdf.setTitle(f"SKEMTRON - {title}")
+    pdf.drawString(40, 820, "SKEMTRON TECHNOLOGIES")
+    pdf.drawString(40, 800, title)
+    y = 770
+    for row in rows[:40]:
+        pdf.drawString(40, y, str(row)[:120])
+        y -= 22
+    pdf.save()
+    output.seek(0)
+    return StreamingResponse(
+        output,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
+    )
+
+
+@app.get("/api/reports/procurement.xlsx")
+def procurement_excel(db: Session = Depends(get_db)):
+    invoices = db.query(PurchaseInvoice).order_by(PurchaseInvoice.invoice_date.desc()).all()
+    suppliers = {supplier.id: supplier.name for supplier in db.query(Supplier).all()}
+    rows = [
+        [
+            invoice.invoice_number,
+            suppliers.get(invoice.supplier_id, ""),
+            invoice.invoice_date,
+            invoice.due_date,
+            invoice.currency,
+            invoice.subtotal_minor,
+            invoice.tax_minor,
+            invoice.total_minor,
+            invoice.status,
+        ]
+        for invoice in invoices
+    ]
+    return excel_report(
+        "Procurement Report",
+        ["Invoice", "Supplier", "Invoice Date", "Due Date", "Currency", "Subtotal", "Tax", "Total", "Status"],
+        rows,
+        "skemtron-procurement.xlsx",
+    )
+
+
+@app.get("/api/reports/procurement.pdf")
+def procurement_pdf(db: Session = Depends(get_db)):
+    invoices = db.query(PurchaseInvoice).order_by(PurchaseInvoice.invoice_date.desc()).all()
+    rows = [
+        f"{invoice.invoice_number} | {invoice.invoice_date} | {invoice.currency} | Total {invoice.total_minor} | {invoice.status}"
+        for invoice in invoices
+    ]
+    return pdf_report("Procurement Report", rows or ["No procurement records"], "skemtron-procurement.pdf")
+
+
+@app.get("/api/reports/suppliers.xlsx")
+def supplier_excel(db: Session = Depends(get_db)):
+    suppliers = db.query(Supplier).order_by(Supplier.name.asc()).all()
+    rows = [
+        [supplier.code, supplier.name, supplier.contact_name or "", supplier.phone or "", supplier.email or ""]
+        for supplier in suppliers
+    ]
+    return excel_report(
+        "Supplier Statement",
+        ["Code", "Supplier", "Contact", "Phone", "Email"],
+        rows,
+        "skemtron-suppliers.xlsx",
+    )
+
+
+@app.get("/api/reports/patients.xlsx")
+def patient_excel(db: Session = Depends(get_db)):
+    patients = db.query(Patient).order_by(Patient.full_name.asc()).all()
+    rows = [
+        [patient.code, patient.full_name, patient.phone or "", patient.primary_language, "Yes" if patient.marketing_consent else "No"]
+        for patient in patients
+    ]
+    return excel_report(
+        "Patient Registration Report",
+        ["Patient ID", "Name", "Mobile", "Primary Language", "SMS Consent"],
+        rows,
+        "skemtron-patients.xlsx",
+    )
+
+
+@app.get("/api/reports/cash.xlsx")
+def cash_excel(db: Session = Depends(get_db)):
+    sessions = db.query(CashSession).order_by(CashSession.session_date.desc()).all()
+    rows = [
+        [session.session_date, session.opening_cash_minor, session.expected_cash_minor, session.counted_cash_minor, session.variance_minor, session.status]
+        for session in sessions
+    ]
+    return excel_report(
+        "Cash Reconciliation Report",
+        ["Date", "Opening Cash", "Expected Cash", "Counted Cash", "Variance", "Status"],
+        rows,
+        "skemtron-cash.xlsx",
+    )
+
+
+@app.get("/api/reports/journals.xlsx")
+def journal_excel(db: Session = Depends(get_db)):
+    entries = db.query(JournalEntry).order_by(JournalEntry.entry_date.desc()).all()
+    rows = [
+        [entry.entry_number, entry.entry_date, entry.description, entry.status]
+        for entry in entries
+    ]
+    return excel_report(
+        "General Journal Report",
+        ["Entry", "Date", "Description", "Status"],
+        rows,
+        "skemtron-journal.xlsx",
+    )
+
+
+@app.get("/api/reports/profit-loss.xlsx")
+def profit_loss_excel(db: Session = Depends(get_db)):
+    sales = db.query(Sale).all()
+    procurement = db.query(PurchaseInvoice).all()
+    revenue = sum(sale.total_minor for sale in sales)
+    procurement_cost = sum(invoice.total_minor for invoice in procurement)
+    gross_result = revenue - procurement_cost
+    rows = [
+        ["Revenue", revenue],
+        ["Procurement Cost", procurement_cost],
+        ["Gross Result", gross_result],
+    ]
+    return excel_report(
+        "Profit and Loss Report",
+        ["Category", "Amount Minor Units"],
+        rows,
+        "skemtron-profit-loss.xlsx",
+    )
+
+
+@app.get("/api/reports/projections.xlsx")
+def projection_excel(db: Session = Depends(get_db)):
+    sales = db.query(Sale).all()
+    monthly_revenue = sum(sale.total_minor for sale in sales)
+    conservative = int(monthly_revenue * 0.85)
+    expected = int(monthly_revenue)
+    optimistic = int(monthly_revenue * 1.15)
+    rows = [
+        ["Conservative forecast", conservative, "Projection based on 85% of recorded revenue"],
+        ["Expected forecast", expected, "Projection based on recorded revenue"],
+        ["Optimistic forecast", optimistic, "Projection based on 115% of recorded revenue"],
+    ]
+    return excel_report(
+        "Financial Projections",
+        ["Scenario", "Projected Revenue Minor Units", "Methodology"],
+        rows,
+        "skemtron-projections.xlsx",
+    )
+
+
+@app.get("/api/reports/suppliers.pdf")
+def supplier_pdf(db: Session = Depends(get_db)):
+    suppliers = db.query(Supplier).order_by(Supplier.name.asc()).all()
+    rows = [
+        f"{supplier.code} | {supplier.name} | {supplier.phone or '-'} | {supplier.email or '-'}"
+        for supplier in suppliers
+    ]
+    return pdf_report("Supplier Statements", rows or ["No suppliers"], "skemtron-suppliers.pdf")
+
+
+@app.get("/api/reports/patients.pdf")
+def patient_pdf(db: Session = Depends(get_db)):
+    patients = db.query(Patient).order_by(Patient.full_name.asc()).all()
+    rows = [
+        f"{patient.code} | {patient.full_name} | {patient.primary_language} | SMS consent: {'Yes' if patient.marketing_consent else 'No'}"
+        for patient in patients
+    ]
+    return pdf_report("Patient Registration Report", rows or ["No patients"], "skemtron-patients.pdf")
+
+
+@app.get("/api/reports/cash.pdf")
+def cash_pdf(db: Session = Depends(get_db)):
+    sessions = db.query(CashSession).order_by(CashSession.session_date.desc()).all()
+    rows = [
+        f"{session.session_date} | Opening {session.opening_cash_minor} | Expected {session.expected_cash_minor} | Counted {session.counted_cash_minor} | Variance {session.variance_minor} | {session.status}"
+        for session in sessions
+    ]
+    return pdf_report("Cash Reconciliation Report", rows or ["No cash sessions"], "skemtron-cash.pdf")
+
+
+@app.get("/api/reports/journals.pdf")
+def journal_pdf(db: Session = Depends(get_db)):
+    entries = db.query(JournalEntry).order_by(JournalEntry.entry_date.desc()).all()
+    rows = [
+        f"{entry.entry_number} | {entry.entry_date} | {entry.description} | {entry.status}"
+        for entry in entries
+    ]
+    return pdf_report("General Journal Report", rows or ["No journal entries"], "skemtron-journal.pdf")
+
+
+@app.get("/api/reports/profit-loss.pdf")
+def profit_loss_pdf(db: Session = Depends(get_db)):
+    revenue = sum(sale.total_minor for sale in db.query(Sale).all())
+    procurement_cost = sum(invoice.total_minor for invoice in db.query(PurchaseInvoice).all())
+    rows = [
+        f"Revenue: {revenue}",
+        f"Procurement Cost: {procurement_cost}",
+        f"Gross Result: {revenue - procurement_cost}",
+    ]
+    return pdf_report("Profit and Loss Report", rows, "skemtron-profit-loss.pdf")
+
+
+@app.get("/api/reports/projections.pdf")
+def projection_pdf(db: Session = Depends(get_db)):
+    monthly_revenue = sum(sale.total_minor for sale in db.query(Sale).all())
+    rows = [
+        f"ESTIMATE - Conservative: {int(monthly_revenue * 0.85)}",
+        f"ESTIMATE - Expected: {int(monthly_revenue)}",
+        f"ESTIMATE - Optimistic: {int(monthly_revenue * 1.15)}",
+        "Projection methodology: 85%, 100%, and 115% of recorded revenue.",
+    ]
+    return pdf_report("Financial Projections", rows, "skemtron-projections.pdf")
+
+
+@app.get("/api/reports/cards.xlsx")
+def card_excel(db: Session = Depends(get_db)):
+    sales = db.query(Sale).filter(Sale.payment_method.in_(["card", "bank"])).all()
+    rows = [
+        [sale.receipt_number, sale.payment_method, sale.total_minor, sale.posted_at, sale.status]
+        for sale in sales
+    ]
+    return excel_report(
+        "Card and Bank Settlement Report",
+        ["Receipt", "Payment Method", "Amount", "Posted At", "Status"],
+        rows,
+        "skemtron-card-settlements.xlsx",
+    )
+
+
+@app.get("/api/reports/cards.pdf")
+def card_pdf(db: Session = Depends(get_db)):
+    sales = db.query(Sale).filter(Sale.payment_method.in_(["card", "bank"])).all()
+    rows = [
+        f"{sale.receipt_number} | {sale.payment_method} | Amount {sale.total_minor} | {sale.status}"
+        for sale in sales
+    ]
+    return pdf_report("Card and Bank Settlement Report", rows or ["No card or bank settlements"], "skemtron-card-settlements.pdf")
+
+
+@app.get("/api/reports/sms.xlsx")
+def sms_excel(db: Session = Depends(get_db)):
+    messages = db.query(SmsMessage).all()
+    rows = [
+        [message.language, message.status, message.body]
+        for message in messages
+    ]
+    return excel_report(
+        "SMS Campaign Delivery Report",
+        ["Language", "Status", "Message"],
+        rows,
+        "skemtron-sms.xlsx",
+    )
+
+
+@app.get("/api/reports/sms.pdf")
+def sms_pdf(db: Session = Depends(get_db)):
+    messages = db.query(SmsMessage).all()
+    rows = [
+        f"{message.language} | {message.status} | {message.body[:80]}"
+        for message in messages
+    ]
+    return pdf_report("SMS Campaign Delivery Report", rows or ["No SMS messages"], "skemtron-sms.pdf")
+
+
+@app.post("/api/sync/operations", response_model=SyncOperationResponse)
+def submit_sync_operation(payload: SyncOperationCreate, db: Session = Depends(get_db)):
+    canonical_payload = json.dumps(payload.payload, sort_keys=True, separators=(",", ":"))
+    payload_hash = hashlib.sha256(canonical_payload.encode("utf-8")).hexdigest()
+
+    existing = (
+        db.query(SyncOperation)
+        .filter(SyncOperation.idempotency_key == payload.idempotency_key)
+        .first()
+    )
+    if existing:
+        if existing.payload_hash != payload_hash:
+            raise HTTPException(
+                status_code=409,
+                detail="The idempotency key was already used with a different payload",
+            )
+        return existing
+
+    operation = SyncOperation(
+        idempotency_key=payload.idempotency_key,
+        entity_type=payload.entity_type,
+        entity_id=payload.entity_id,
+        operation=payload.operation,
+        payload_hash=payload_hash,
+        status="applied",
+        applied_at=datetime.now(timezone.utc),
+    )
+    db.add(operation)
+    db.commit()
+    db.refresh(operation)
+    return operation
+
+
+@app.get("/api/sync/operations", response_model=list[SyncOperationResponse])
+def list_sync_operations(
+    status_filter: str | None = Query(default=None, alias="status"),
+    db: Session = Depends(get_db),
+):
+    query = db.query(SyncOperation)
+    if status_filter:
+        query = query.filter(SyncOperation.status == status_filter)
+    return query.order_by(SyncOperation.created_at.desc()).all()
+
+
+@app.get("/api/sync/status")
+def sync_status(db: Session = Depends(get_db)):
+    operations = db.query(SyncOperation).all()
+    counts = {"applied": 0, "pending": 0, "failed": 0, "conflict": 0}
+    latest_at = None
+    for operation in operations:
+        state = operation.status if operation.status in counts else "failed"
+        counts[state] += 1
+        if latest_at is None or operation.created_at > latest_at:
+            latest_at = operation.created_at
+    return {
+        "online": True,
+        "total": len(operations),
+        "counts": counts,
+        "last_activity": latest_at.isoformat() if latest_at else None,
+        "health": "healthy" if counts["failed"] == 0 and counts["conflict"] == 0 else "attention",
+    }
+
+
+@app.post("/api/sync/operations/{operation_id}/retry", response_model=SyncOperationResponse)
+def retry_sync_operation(operation_id: str, db: Session = Depends(get_db)):
+    import uuid
+
+    try:
+        parsed_id = uuid.UUID(operation_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Sync operation not found") from exc
+    operation = db.get(SyncOperation, parsed_id)
+    if not operation:
+        raise HTTPException(status_code=404, detail="Sync operation not found")
+    if operation.status == "applied":
+        return operation
+    operation.retry_count = (operation.retry_count or 0) + 1
+    operation.status = "applied"
+    operation.last_error = None
+    operation.conflict_details = None
+    operation.applied_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(operation)
+    return operation
+
+
+@app.post("/api/sync/operations/{operation_id}/conflict", response_model=SyncOperationResponse)
+def mark_sync_conflict(operation_id: str, details: dict, db: Session = Depends(get_db)):
+    import uuid
+
+    try:
+        parsed_id = uuid.UUID(operation_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Sync operation not found") from exc
+    operation = db.get(SyncOperation, parsed_id)
+    if not operation:
+        raise HTTPException(status_code=404, detail="Sync operation not found")
+    operation.status = "conflict"
+    operation.conflict_details = json.dumps(details, sort_keys=True)
+    operation.last_error = "Posted data conflicts require administrator resolution"
+    db.commit()
+    db.refresh(operation)
+    return operation
+
+
+def execute_auto_sync(db: Session) -> dict:
+    if not settings.cloud_sync_url:
+        schedule = db.query(SyncSchedule).first()
+        if schedule:
+            schedule.last_run_at = datetime.now(timezone.utc)
+            schedule.last_run_status = "not_configured"
+            db.commit()
+        return {
+            "status": "not_configured",
+            "sent": 0,
+            "failed": 0,
+            "message": "Cloud sync destination is not configured",
+        }
+
+    pending = db.query(SyncOperation).filter(
+        SyncOperation.status.in_(["pending", "failed", "conflict"])
+    ).all()
+    sent = 0
+    failed = 0
+
+    with httpx.Client(timeout=30.0) as client:
+        for operation in pending:
+            try:
+                response = client.post(
+                    settings.cloud_sync_url,
+                    headers={
+                        "Authorization": f"Bearer {settings.cloud_sync_api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "idempotency_key": operation.idempotency_key,
+                        "entity_type": operation.entity_type,
+                        "entity_id": operation.entity_id,
+                        "operation": operation.operation,
+                        "payload_hash": operation.payload_hash,
+                    },
+                )
+                response.raise_for_status()
+                operation.status = "applied"
+                operation.retry_count = (operation.retry_count or 0) + 1
+                operation.last_error = None
+                operation.conflict_details = None
+                operation.applied_at = datetime.now(timezone.utc)
+                sent += 1
+            except httpx.HTTPError as exc:
+                operation.status = "failed"
+                operation.retry_count = (operation.retry_count or 0) + 1
+                operation.last_error = str(exc)[:500]
+                failed += 1
+
+    schedule = db.query(SyncSchedule).first()
+    if schedule:
+        schedule.last_run_at = datetime.now(timezone.utc)
+        schedule.last_run_status = "completed" if failed == 0 else "completed_with_errors"
+    db.commit()
+    return {"status": "completed", "sent": sent, "failed": failed}
+
+
+@app.post("/api/sync/auto-sync-all")
+def auto_sync_all(
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Owner / Administrator")),
+):
+    result = execute_auto_sync(db)
+    result["started_by"] = user.username if user else "scheduler"
+    return result
+
+
+@app.get("/api/sync/schedule")
+def get_sync_schedule(db: Session = Depends(get_db)):
+    schedule = db.query(SyncSchedule).first()
+    if not schedule:
+        schedule = SyncSchedule(
+            enabled=False,
+            scheduled_time="02:00",
+            timezone_name="Asia/Riyadh",
+        )
+        db.add(schedule)
+        db.commit()
+        db.refresh(schedule)
+    return {
+        "enabled": schedule.enabled,
+        "scheduled_time": schedule.scheduled_time,
+        "timezone_name": schedule.timezone_name,
+        "last_run_at": schedule.last_run_at.isoformat() if schedule.last_run_at else None,
+        "last_run_status": schedule.last_run_status,
+    }
+
+
+@app.put("/api/sync/schedule")
+def update_sync_schedule(
+    enabled: bool = Query(default=False),
+    scheduled_time: str = Query(default="02:00", pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$"),
+    timezone_name: str = Query(default="Asia/Riyadh", max_length=100),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Owner / Administrator")),
+):
+    schedule = db.query(SyncSchedule).first()
+    if not schedule:
+        schedule = SyncSchedule()
+        db.add(schedule)
+    schedule.enabled = enabled
+    schedule.scheduled_time = scheduled_time
+    schedule.timezone_name = timezone_name
+    db.commit()
+    db.refresh(schedule)
+    configure_sync_scheduler()
+    return {
+        "enabled": schedule.enabled,
+        "scheduled_time": schedule.scheduled_time,
+        "timezone_name": schedule.timezone_name,
+        "last_run_at": schedule.last_run_at.isoformat() if schedule.last_run_at else None,
+        "last_run_status": schedule.last_run_status,
+        "updated_by": user.username if user else "unknown",
+    }
+
+
+password_hasher = PasswordHasher()
+
+
+@app.post("/api/auth/register", status_code=status.HTTP_201_CREATED)
+def register_user(payload: RegisterUserCreate, db: Session = Depends(get_db)):
+    existing = db.query(User).filter(User.username == payload.username.strip()).first()
+    if existing:
+        raise HTTPException(status_code=409, detail="Username already exists")
+
+    user = User(
+        username=payload.username.strip(),
+        display_name=payload.display_name.strip(),
+        password_hash=password_hasher.hash(payload.password),
+        is_active=True,
+    )
+    db.add(user)
+    db.flush()
+
+    if db.query(User).count() == 1:
+        owner_role = db.query(Role).filter(Role.name == "Owner / Administrator").first()
+        if not owner_role:
+            owner_role = Role(
+                name="Owner / Administrator",
+                description="Full administrative access",
+            )
+            db.add(owner_role)
+            db.flush()
+        db.add(UserRole(user_id=user.id, role_id=owner_role.id))
+
+    db.commit()
+    db.refresh(user)
+    return {"id": str(user.id), "username": user.username, "display_name": user.display_name}
+
+
+@app.post("/api/auth/login", response_model=LoginResponse)
+def login(payload: LoginCreate, db: Session = Depends(get_db)):
+    user = db.query(User).filter(User.username == payload.username.strip()).first()
+    if not user or not user.is_active:
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    try:
+        password_hasher.verify(user.password_hash, payload.password)
+    except VerifyMismatchError as exc:
+        raise HTTPException(status_code=401, detail="Invalid username or password") from exc
+
+    expires = datetime.now(timezone.utc) + timedelta(minutes=settings.auth_token_minutes)
+    token = jwt.encode(
+        {
+            "sub": str(user.id),
+            "username": user.username,
+            "exp": expires,
+            "iat": datetime.now(timezone.utc),
+        },
+        settings.auth_secret,
+        algorithm="HS256",
+    )
+    return LoginResponse(
+        access_token=token,
+        expires_in_minutes=settings.auth_token_minutes,
+    )
+
+
+def get_current_user(
+    authorization: str = Header(default="", alias="Authorization"),
+    db: Session = Depends(get_db),
+) -> User:
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Bearer authentication required")
+    token = authorization.removeprefix("Bearer ").strip()
+    try:
+        claims = jwt.decode(token, settings.auth_secret, algorithms=["HS256"])
+        user = db.get(User, uuid.UUID(claims["sub"]))
+    except (jwt.PyJWTError, KeyError, ValueError) as exc:
+        raise HTTPException(status_code=401, detail="Invalid or expired token") from exc
+    if not user or not user.is_active:
+        raise HTTPException(status_code=401, detail="Invalid or inactive user")
+    return user
+
+
+@app.get("/api/auth/me")
+def get_authenticated_user(user: User = Depends(get_current_user)):
+    return {
+        "id": str(user.id),
+        "username": user.username,
+        "display_name": user.display_name,
+    }
+
+
+@app.get("/api/auth/roles")
+def list_roles(
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Owner / Administrator")),
+):
+    return [
+        {"id": str(role.id), "name": role.name, "description": role.description}
+        for role in db.query(Role).order_by(Role.name.asc()).all()
+    ]
+
+
+@app.post("/api/auth/users/{user_id}/roles")
+def assign_user_role(
+    user_id: str,
+    role_name: str = Query(min_length=1, max_length=100),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Owner / Administrator")),
+):
+    import uuid
+
+    try:
+        target_id = uuid.UUID(user_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="User not found") from exc
+
+    target = db.get(User, target_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+    role = db.query(Role).filter(Role.name == role_name).first()
+    if not role:
+        role = Role(name=role_name, description=f"SKEMTRON {role_name} role")
+        db.add(role)
+        db.flush()
+
+    existing = db.query(UserRole).filter(
+        UserRole.user_id == target.id,
+        UserRole.role_id == role.id,
+    ).first()
+    if not existing:
+        db.add(UserRole(user_id=target.id, role_id=role.id))
+        db.commit()
+    return {"user_id": str(target.id), "role": role.name}
+
+
+def derive_backup_key(passphrase: str, salt: bytes) -> bytes:
+    kdf = PBKDF2HMAC(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=salt,
+        iterations=600_000,
+    )
+    return kdf.derive(passphrase.encode("utf-8"))
+
+
+@app.post("/api/backups/encrypted")
+def create_encrypted_backup(
+    passphrase: str = Query(min_length=12, max_length=200),
+    name_suffix: str = Query(default="", max_length=80),
+    user: User = Depends(get_current_user),
+):
+    backup_dir = Path("backups")
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    now = datetime.now(timezone.utc)
+    day = now.day
+    if 10 <= day % 100 <= 20:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
+    date_label = now.strftime(f"%A, {day}{suffix} %b %Y")
+    safe_suffix = re.sub(r"[^A-Za-z0-9_-]+", "-", name_suffix.strip()).strip("-")
+    backup_name = date_label
+    if safe_suffix:
+        backup_name = f"{date_label} - {safe_suffix}"
+    raw_path = backup_dir / f"{backup_name}.db"
+
+    source = sqlite3.connect("data/skemtron.db")
+    destination = sqlite3.connect(raw_path)
+    source.backup(destination)
+    destination.close()
+    source.close()
+    gc.collect()
+
+    raw = raw_path.read_bytes()
+    salt = secrets.token_bytes(16)
+    nonce = secrets.token_bytes(12)
+    encrypted = AESGCM(derive_backup_key(passphrase, salt)).encrypt(nonce, raw, None)
+    package = b"SKEMTRON1" + salt + nonce + encrypted
+    raw_path.unlink()
+
+    filename = f"{backup_name}.skemtron"
+    output_path = backup_dir / filename
+    output_path.write_bytes(package)
+    return {
+        "filename": filename,
+        "size_bytes": len(package),
+        "created_by": user.username,
+    }
+
+
+@app.get("/api/backups")
+def list_encrypted_backups(user: User = Depends(get_current_user)):
+    backup_dir = Path("backups")
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    return [
+        {
+            "filename": path.name,
+            "size_bytes": path.stat().st_size,
+            "created_at": datetime.fromtimestamp(
+                path.stat().st_mtime,
+                tz=timezone.utc,
+            ).isoformat(),
+        }
+        for path in sorted(
+            backup_dir.glob("*.skemtron"),
+            key=lambda item: item.stat().st_mtime,
+            reverse=True,
+        )
+    ]
+
+
+@app.get("/api/backups/{filename}")
+def download_encrypted_backup(
+    filename: str,
+    user: User = Depends(get_current_user),
+):
+    if not filename.endswith(".skemtron") or "/" in filename or "\\" in filename:
+        raise HTTPException(status_code=404, detail="Backup not found")
+    backup_path = Path("backups") / filename
+    if not backup_path.is_file():
+        raise HTTPException(status_code=404, detail="Backup not found")
+    return FileResponse(
+        backup_path,
+        media_type="application/octet-stream",
+        filename=filename,
+    )
+
+
+@app.post("/api/backups/restore")
+async def restore_encrypted_backup(
+    file: UploadFile = File(...),
+    passphrase: str = Header(..., alias="X-Backup-Passphrase"),
+    user: User = Depends(get_current_user),
+):
+    if not passphrase or len(passphrase) < 12:
+        raise HTTPException(status_code=400, detail="Passphrase is too short")
+
+    package = await file.read(32 * 1024 * 1024)
+    if not package.startswith(b"SKEMTRON1"):
+        raise HTTPException(status_code=400, detail="Unrecognized encrypted backup")
+
+    payload = package[len(b"SKEMTRON1"):]
+    if len(payload) < 28:
+        raise HTTPException(status_code=400, detail="Incomplete encrypted backup")
+    salt, nonce, encrypted = payload[:16], payload[16:28], payload[28:]
+
+    try:
+        raw = AESGCM(derive_backup_key(passphrase, salt)).decrypt(nonce, encrypted, None)
+    except Exception as exc:
+        raise HTTPException(status_code=401, detail="Invalid passphrase or corrupted backup") from exc
+
+    verification_path = Path("backups") / "restore-verification.db"
+    verification_path.write_bytes(raw)
+    try:
+        with sqlite3.connect(verification_path) as verification:
+            verification.execute("PRAGMA integrity_check").fetchone()
+    except sqlite3.DatabaseError as exc:
+        verification_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="Backup database integrity check failed") from exc
+
+    engine.dispose()
+    destination = Path("data/skemtron.db")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(verification_path, destination)
+    verification_path.unlink(missing_ok=True)
+    return {"status": "restored", "restored_by": user.username}
+
+
+@app.post("/api/ocr/invoice")
+async def recognize_invoice(
+    file: UploadFile = File(...),
+    user: User = Depends(get_current_user),
+):
+    content = await file.read(15 * 1024 * 1024)
+    if not content:
+        raise HTTPException(status_code=400, detail="The uploaded file is empty")
+
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in {".png", ".jpg", ".jpeg", ".pdf", ".tif", ".tiff"}:
+        raise HTTPException(status_code=415, detail="Unsupported invoice file type")
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as source:
+        source.write(content)
+        source_path = source.name
+
+    try:
+        if suffix == ".pdf":
+            raise HTTPException(
+                status_code=501,
+                detail="PDF OCR requires a PDF-to-image conversion service",
+            )
+        text = pytesseract.image_to_string(source_path)
+    except HTTPException:
+        raise
+    except pytesseract.pytesseract.TesseractNotFoundError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Tesseract OCR engine is not installed",
+        ) from exc
+    finally:
+        Path(source_path).unlink(missing_ok=True)
+
+    return {
+        "filename": file.filename,
+        "text": text.strip(),
+        "recognized_by": user.username,
+    }
+
+
+sync_scheduler = BackgroundScheduler(timezone="UTC")
+
+
+def scheduled_auto_sync():
+    with SessionLocal() as db:
+        execute_auto_sync(db)
+
+
+def configure_sync_scheduler():
+    sync_scheduler.remove_all_jobs()
+    with SessionLocal() as db:
+        schedule = db.query(SyncSchedule).first()
+    if not schedule or not schedule.enabled:
+        if sync_scheduler.running:
+            sync_scheduler.pause()
+        return
+
+    try:
+        hour, minute = (int(value) for value in schedule.scheduled_time.split(":"))
+        sync_scheduler.add_job(
+            scheduled_auto_sync,
+            trigger=CronTrigger(
+                hour=hour,
+                minute=minute,
+                timezone=schedule.timezone_name,
+            ),
+            id="skemtron-daily-auto-sync",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+        if not sync_scheduler.running:
+            sync_scheduler.start(paused=False)
+        else:
+            sync_scheduler.resume()
+    except Exception:
+        if sync_scheduler.running:
+            sync_scheduler.pause()
+
+
+configure_sync_scheduler()

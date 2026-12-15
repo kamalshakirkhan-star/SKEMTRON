@@ -1,0 +1,65 @@
+# SKEMTRON Pharmacy Management System
+
+Commercial, offline-first pharmacy financial and management platform.
+
+## Current status
+
+Phase 1 foundation: project structure, local API, SQLite database, Alembic migrations,
+and a responsive React shell. Medicine inventory and stock management are intentionally excluded.
+
+## Requirements
+
+- Windows 10 or later
+- Python 3.12
+- Node.js 24 LTS or later
+- Git
+
+## Web application
+
+```powershell
+cd apps\web
+npm install
+npm run dev
+```
+
+The web application is available at `http://localhost:5173`.
+
+## Backend
+
+```powershell
+py -3.12 -m venv .venv
+.\\.venv\\Scripts\\python -m pip install --upgrade pip
+.\\.venv\\Scripts\\python -m pip install -r backend\requirements.txt
+.\\.venv\\Scripts\\python -m alembic -c backend\alembic.ini upgrade head
+.\\.venv\\Scripts\\python -m uvicorn app.main:app --app-dir backend --reload
+```
+
+The API is available at `http://127.0.0.1:8000`, with documentation at
+`http://127.0.0.1:8000/docs`.
+
+## Verification
+
+```powershell
+.\\.venv\\Scripts\\python.exe -m pytest -q backend/tests
+
+cd apps\web
+npm run build
+npx playwright install chromium
+npm run test:e2e
+
+cd ..\desktop
+npm install
+npm run dist
+```
+
+## Production configuration
+
+Set `SKEMTRON_AUTH_SECRET` to a cryptographically random value before starting outside
+local mode. Set `SKEMTRON_ENVIRONMENT=production` and `SKEMTRON_DATABASE_URL` to the
+managed PostgreSQL connection URL.
+
+Copy `.env.example` to `.env`, set all required values, and start the service:
+
+```powershell
+docker compose --env-file .env up --build
+```
