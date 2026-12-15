@@ -189,6 +189,13 @@ class CashSession(Base, TimestampMixin):
     expected_cash_minor: Mapped[int] = mapped_column(Integer, nullable=False)
     counted_cash_minor: Mapped[int] = mapped_column(Integer, nullable=False)
     variance_minor: Mapped[int] = mapped_column(Integer, nullable=False)
+    cash_sale_minor: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    atm_sale_minor: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    credit_sale_minor: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_sale_minor: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    expense_minor: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    expense_description: Mapped[str | None] = mapped_column(String(500))
+    atm_balance_minor: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     status: Mapped[str] = mapped_column(String(20), nullable=False)
 
 

@@ -56,6 +56,10 @@ The Windows desktop build packages its own backend runtime. The first
 `npm run dist` creates a Python 3.12 build environment and installs the
 dependencies listed in `backend\build-requirements.txt`; installed users do not
 need Python or an internet connection to run the application.
+The build host must also have Tesseract OCR installed in
+`C:\Program Files\Tesseract-OCR`; the installer bundles the OCR engine,
+English/orientation data, and third-party license notices. OCR supports image
+files and PDF invoices up to 20 pages.
 
 ## Production configuration
 

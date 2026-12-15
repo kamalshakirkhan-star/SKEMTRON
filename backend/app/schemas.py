@@ -187,8 +187,9 @@ class JournalEntryResponse(BaseModel):
 class CashCloseCreate(BaseModel):
     session_date: date
     opening_cash_minor: int = Field(ge=0)
-    expected_cash_minor: int = Field(ge=0)
     counted_cash_minor: int = Field(ge=0)
+    expense_minor: int = Field(default=0, ge=0)
+    expense_description: str | None = Field(default=None, max_length=500)
 
 
 class CashCloseResponse(BaseModel):
@@ -200,6 +201,13 @@ class CashCloseResponse(BaseModel):
     expected_cash_minor: int
     counted_cash_minor: int
     variance_minor: int
+    cash_sale_minor: int
+    atm_sale_minor: int
+    credit_sale_minor: int
+    total_sale_minor: int
+    expense_minor: int
+    expense_description: str | None
+    atm_balance_minor: int
     status: str
 
 

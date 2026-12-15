@@ -1,9 +1,8 @@
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from io import BytesIO
 import hashlib
 import json
-from datetime import timedelta
 import jwt
 import os
 import shutil
@@ -11,10 +10,12 @@ import tempfile
 import sqlite3
 import secrets
 import pytesseract
+import pypdfium2 as pdfium
 import uuid
 import gc
 import httpx
 import re
+from zoneinfo import ZoneInfo
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -82,6 +83,11 @@ from app.schemas import (
     SupplierPaymentCreate,
     SupplierPaymentResponse,
 )
+
+BUSINESS_TIMEZONE = ZoneInfo("Asia/Riyadh")
+
+if os.getenv("SKEMTRON_TESSERACT_CMD"):
+    pytesseract.pytesseract.tesseract_cmd = os.environ["SKEMTRON_TESSERACT_CMD"]
 
 
 Path("data").mkdir(parents=True, exist_ok=True)
@@ -384,6 +390,7 @@ def list_supplier_payments(
         },
         "suppliers": [
             {
+                "id": str(payment.id),
                 "supplier_id": str(payment.supplier_id),
                 "supplier_name": suppliers[payment.supplier_id].name if payment.supplier_id in suppliers else "",
                 "supplier_code": suppliers[payment.supplier_id].code if payment.supplier_id in suppliers else "",
@@ -542,6 +549,91 @@ def list_sales(
     return db.query(Sale).order_by(Sale.posted_at.desc()).limit(limit).all()
 
 
+def monthly_sales_breakdown(db: Session) -> dict:
+    today = datetime.now(BUSINESS_TIMEZONE).date()
+    current_month_index = today.year * 12 + today.month - 1
+    month_rows = []
+    for offset in range(11, -1, -1):
+        month_index = current_month_index - offset
+        year, month_zero_based = divmod(month_index, 12)
+        month = month_zero_based + 1
+        month_rows.append({
+            "month": f"{year:04d}-{month:02d}",
+            "label": date(year, month, 1).strftime("%b %Y"),
+            "cash_minor": 0,
+            "atm_minor": 0,
+            "credit_minor": 0,
+            "total_minor": 0,
+            "sale_count": 0,
+        })
+
+    start_date = date.fromisoformat(month_rows[0]["month"] + "-01")
+    next_month_index = current_month_index + 1
+    next_year, next_month_zero_based = divmod(next_month_index, 12)
+    end_date = date(next_year, next_month_zero_based + 1, 1)
+    sales = (
+        db.query(Sale)
+        .filter(
+            Sale.status == "posted",
+            Sale.posted_at >= business_date_as_utc(start_date),
+            Sale.posted_at < business_date_as_utc(end_date),
+        )
+        .all()
+    )
+    rows_by_month = {row["month"]: row for row in month_rows}
+    for sale in sales:
+        if not sale.posted_at:
+            continue
+        local_month = sale.posted_at.replace(tzinfo=timezone.utc).astimezone(
+            BUSINESS_TIMEZONE
+        ).strftime("%Y-%m")
+        row = rows_by_month.get(local_month)
+        if not row:
+            continue
+        method = sale.payment_method.lower()
+        if method == "cash":
+            row["cash_minor"] += sale.total_minor
+        elif method in {"card", "bank", "atm", "mada"}:
+            row["atm_minor"] += sale.total_minor
+        elif method == "credit":
+            row["credit_minor"] += sale.total_minor
+        row["total_minor"] += sale.total_minor
+        row["sale_count"] += 1
+
+    language_counts = dict(
+        db.query(Patient.primary_language, func.count(Patient.id))
+        .group_by(Patient.primary_language)
+        .all()
+    )
+    total_sales_minor = sum(row["total_minor"] for row in month_rows)
+    recent_months = month_rows[-3:]
+    projected_monthly_minor = round(
+        sum(row["total_minor"] for row in recent_months) / len(recent_months)
+    )
+    return {
+        "patient_language_counts": language_counts,
+        "monthly_sales": month_rows,
+        "totals_by_method": {
+            "cash_minor": sum(row["cash_minor"] for row in month_rows),
+            "atm_minor": sum(row["atm_minor"] for row in month_rows),
+            "credit_minor": sum(row["credit_minor"] for row in month_rows),
+            "total_minor": total_sales_minor,
+        },
+        "average_monthly_minor": round(total_sales_minor / len(month_rows)),
+        "projections": {
+            "basis_months": 3,
+            "conservative_minor": round(projected_monthly_minor * 3 * 0.9),
+            "expected_minor": projected_monthly_minor * 3,
+            "optimistic_minor": round(projected_monthly_minor * 3 * 1.1),
+        },
+    }
+
+
+@app.get("/api/analytics/dashboard")
+def get_dashboard_analytics(db: Session = Depends(get_db)):
+    return monthly_sales_breakdown(db)
+
+
 @app.post("/api/accounts", response_model=AccountResponse, status_code=status.HTTP_201_CREATED)
 def create_account(
     payload: AccountCreate,
@@ -630,19 +722,70 @@ def list_journal_entries(
     return db.query(JournalEntry).order_by(JournalEntry.entry_date.desc()).limit(limit).all()
 
 
+def daily_sales_breakdown(db: Session, session_date: date) -> dict[str, int]:
+    start = business_date_as_utc(session_date)
+    end = business_date_as_utc(session_date + timedelta(days=1))
+    breakdown = {"cash_minor": 0, "atm_minor": 0, "credit_minor": 0}
+    sales = (
+        db.query(Sale)
+        .filter(
+            Sale.status == "posted",
+            Sale.posted_at >= start,
+            Sale.posted_at < end,
+        )
+        .all()
+    )
+    for sale in sales:
+        method = sale.payment_method.lower()
+        if method == "cash":
+            breakdown["cash_minor"] += sale.total_minor
+        elif method in {"card", "bank", "atm", "mada"}:
+            breakdown["atm_minor"] += sale.total_minor
+        elif method == "credit":
+            breakdown["credit_minor"] += sale.total_minor
+    return breakdown
+
+
+def business_date_as_utc(value: date) -> datetime:
+    return datetime.combine(value, time.min, tzinfo=BUSINESS_TIMEZONE).astimezone(
+        timezone.utc
+    ).replace(tzinfo=None)
+
+
+@app.get("/api/cash-close/summary")
+def get_cash_close_summary(session_date: date, db: Session = Depends(get_db)):
+    breakdown = daily_sales_breakdown(db, session_date)
+    return {
+        **breakdown,
+        "total_sale_minor": sum(breakdown.values()),
+    }
+
+
 @app.post("/api/cash-close", response_model=CashCloseResponse, status_code=status.HTTP_201_CREATED)
 def close_cash_session(
     payload: CashCloseCreate,
     db: Session = Depends(get_db),
     user: User = Depends(require_roles("Cashier", "Accountant")),
 ):
-    variance = payload.counted_cash_minor - payload.expected_cash_minor
+    breakdown = daily_sales_breakdown(db, payload.session_date)
+    expected_cash_minor = (
+        payload.opening_cash_minor + breakdown["cash_minor"] - payload.expense_minor
+    )
+    total_sale_minor = sum(breakdown.values())
+    variance = payload.counted_cash_minor - expected_cash_minor
     close = CashSession(
         session_date=payload.session_date,
         opening_cash_minor=payload.opening_cash_minor,
-        expected_cash_minor=payload.expected_cash_minor,
+        expected_cash_minor=expected_cash_minor,
         counted_cash_minor=payload.counted_cash_minor,
         variance_minor=variance,
+        cash_sale_minor=breakdown["cash_minor"],
+        atm_sale_minor=breakdown["atm_minor"],
+        credit_sale_minor=breakdown["credit_minor"],
+        total_sale_minor=total_sale_minor,
+        expense_minor=payload.expense_minor,
+        expense_description=payload.expense_description,
+        atm_balance_minor=breakdown["atm_minor"],
         status="balanced" if variance == 0 else "variance",
     )
     db.add(close)
@@ -1103,12 +1246,40 @@ def patient_excel(db: Session = Depends(get_db)):
 def cash_excel(db: Session = Depends(get_db)):
     sessions = db.query(CashSession).order_by(CashSession.session_date.desc()).all()
     rows = [
-        [session.session_date, session.opening_cash_minor, session.expected_cash_minor, session.counted_cash_minor, session.variance_minor, session.status]
+        [
+            session.session_date,
+            session.cash_sale_minor,
+            session.atm_sale_minor,
+            session.credit_sale_minor,
+            session.total_sale_minor,
+            session.expense_minor,
+            session.expense_description or "",
+            session.opening_cash_minor,
+            session.expected_cash_minor,
+            session.counted_cash_minor,
+            session.atm_balance_minor,
+            session.variance_minor,
+            session.status,
+        ]
         for session in sessions
     ]
     return excel_report(
         "Cash Reconciliation Report",
-        ["Date", "Opening Cash", "Expected Cash", "Counted Cash", "Variance", "Status"],
+        [
+            "Date",
+            "Cash Sale",
+            "ATM Sale",
+            "Credit Sale",
+            "Total Sale",
+            "Expense",
+            "Expense Description",
+            "Opening Cash",
+            "Expected Cash",
+            "Counted Cash",
+            "ATM Balance",
+            "Variance",
+            "Status",
+        ],
         rows,
         "skemtron-cash.xlsx",
     )
@@ -1192,10 +1363,15 @@ def patient_pdf(db: Session = Depends(get_db)):
 @app.get("/api/reports/cash.pdf")
 def cash_pdf(db: Session = Depends(get_db)):
     sessions = db.query(CashSession).order_by(CashSession.session_date.desc()).all()
-    rows = [
-        f"{session.session_date} | Opening {session.opening_cash_minor} | Expected {session.expected_cash_minor} | Counted {session.counted_cash_minor} | Variance {session.variance_minor} | {session.status}"
-        for session in sessions
-    ]
+    rows = []
+    for session in sessions:
+        rows.extend(
+            [
+                f"{session.session_date} | Cash sale {session.cash_sale_minor} | ATM sale {session.atm_sale_minor} | Credit sale {session.credit_sale_minor}",
+                f"Total sale {session.total_sale_minor} | Expense {session.expense_minor} | {session.expense_description or 'No description'}",
+                f"Opening {session.opening_cash_minor} | Expected {session.expected_cash_minor} | Cash balance {session.counted_cash_minor} | ATM balance {session.atm_balance_minor} | Variance {session.variance_minor} | {session.status}",
+            ]
+        )
     return pdf_report("Cash Reconciliation Report", rows or ["No cash sessions"], "skemtron-cash.pdf")
 
 
@@ -1770,6 +1946,39 @@ async def restore_encrypted_backup(
     return {"status": "restored", "restored_by": user.username}
 
 
+def extract_invoice_text(source_path: str) -> str:
+    if Path(source_path).suffix.lower() != ".pdf":
+        return pytesseract.image_to_string(source_path)
+
+    try:
+        document = pdfium.PdfDocument(source_path)
+    except pdfium.PdfiumError as exc:
+        raise HTTPException(status_code=400, detail="The uploaded PDF could not be read") from exc
+
+    try:
+        if len(document) > 20:
+            raise HTTPException(status_code=413, detail="PDF invoices are limited to 20 pages")
+        page_text = []
+        for page in document:
+            bitmap = None
+            image = None
+            try:
+                bitmap = page.render(scale=2)
+                image = bitmap.to_pil()
+                page_text.append(pytesseract.image_to_string(image))
+            finally:
+                if image is not None:
+                    image.close()
+                if bitmap is not None:
+                    bitmap.close()
+                page.close()
+        return "\n".join(page_text)
+    except pdfium.PdfiumError as exc:
+        raise HTTPException(status_code=400, detail="The uploaded PDF could not be read") from exc
+    finally:
+        document.close()
+
+
 @app.post("/api/ocr/invoice")
 async def recognize_invoice(
     file: UploadFile = File(...),
@@ -1788,12 +1997,7 @@ async def recognize_invoice(
         source_path = source.name
 
     try:
-        if suffix == ".pdf":
-            raise HTTPException(
-                status_code=501,
-                detail="PDF OCR requires a PDF-to-image conversion service",
-            )
-        text = pytesseract.image_to_string(source_path)
+        text = extract_invoice_text(source_path)
     except HTTPException:
         raise
     except pytesseract.pytesseract.TesseractNotFoundError as exc:

@@ -20,6 +20,64 @@ type Supplier = {
   representative_phone?: string | null;
 };
 
+type SupplierPaymentRecord = {
+  id: string;
+  supplier_id: string;
+  supplier_name: string;
+  supplier_code: string;
+  payment_invoice_number: string;
+  stock_invoice_number?: string | null;
+  amount_paid_minor: number;
+  outstanding_minor: number;
+  payment_date: string;
+  created_at: string;
+};
+
+type MonthlySales = {
+  month: string;
+  label: string;
+  cash_minor: number;
+  atm_minor: number;
+  credit_minor: number;
+  total_minor: number;
+  sale_count: number;
+};
+
+type DashboardAnalytics = {
+  patient_language_counts: Record<string, number>;
+  monthly_sales: MonthlySales[];
+  totals_by_method: {
+    cash_minor: number;
+    atm_minor: number;
+    credit_minor: number;
+    total_minor: number;
+  };
+  average_monthly_minor: number;
+  projections: {
+    basis_months: number;
+    conservative_minor: number;
+    expected_minor: number;
+    optimistic_minor: number;
+  };
+};
+
+type CashCloseRecord = {
+  id: string;
+  session_date: string;
+  opening_cash_minor: number;
+  expected_cash_minor: number;
+  counted_cash_minor: number;
+  variance_minor: number;
+  cash_sale_minor: number;
+  atm_sale_minor: number;
+  credit_sale_minor: number;
+  total_sale_minor: number;
+  expense_minor: number;
+  expense_description?: string | null;
+  atm_balance_minor: number;
+  status: string;
+};
+
 type Account = {
   id: string;
   code: string;
@@ -64,6 +122,7 @@ type ModuleName =
   | "OCR";
 
 const API = "http://127.0.0.1:8000";
+const formatMinor = (amount: number) => (amount / 100).toFixed(2);
 
 const todayOrdinalLabel = () => {
   const now = new Date();
@@ -89,11 +148,23 @@ export default function App() {
   const [message, setMessage] = useState("");
   const [patients, setPatients] = useState<Patient[]>([]);
   const [sales, setSales] = useState<Array<{ total_minor: number; payment_method: string }>>([]);
+  const [dashboardAnalytics, setDashboardAnalytics] = useState<DashboardAnalytics | null>(null);
   const [patientSearch, setPatientSearch] = useState("");
   const [patientSearchResults, setPatientSearchResults] = useState<Patient[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [supplierSearch, setSupplierSearch] = useState("");
   const [supplierResults, setSupplierResults] = useState<Supplier[]>([]);
+  const [selectedSupplierId, setSelectedSupplierId] = useState("");
+  const [showOutstandingOnly, setShowOutstandingOnly] = useState(false);
+  const [supplierPayments, setSupplierPayments] = useState<SupplierPaymentRecord[]>([]);
+  const [supplierPaymentForm, setSupplierPaymentForm] = useState({
+    supplier_id: "",
+    payment_invoice_number: "",
+    stock_invoice_number: "",
+    amount_paid: "",
+    outstanding: "",
+    payment_date: new Date().toISOString().slice(0, 10),
+  });
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [patientForm, setPatientForm] = useState({
     full_name: "",
@@ -140,13 +211,17 @@ export default function App() {
   const [reconciliationForm, setReconciliationForm] = useState({
     session_date: new Date().toISOString().slice(0, 10),
     opening_cash: "",
-    expected_cash: "",
     counted_cash: "",
-    atm_sale: "",
-    credit_sale: "",
     expense: "",
     expense_description: "",
   });
+  const [reconciliationSales, setReconciliationSales] = useState({
+    cash_minor: 0,
+    atm_minor: 0,
+    credit_minor: 0,
+    total_sale_minor: 0,
+  });
+  const [cashSessions, setCashSessions] = useState<CashCloseRecord[]>([]);
   const [smsForm, setSmsForm] = useState({
     name: "",
     pharmacy_name: "Sama Al Dawa Pharmacy, Mushrifa Jeddah",
@@ -200,7 +275,7 @@ export default function App() {
   const [syncEntityType, setSyncEntityType] = useState("sale");
   const [syncOperation, setSyncOperation] = useState("post");
 
-  const postWorkflow = async (path: string, payload: unknown) => {
+  const postWorkflow = async (path: string, payload: unknown): Promise<boolean> => {
     setWorkflowMessage("");
     const response = await fetch(`${API}${path}`, {
       method: "POST",
@@ -209,6 +284,7 @@ export default function App() {
     });
     const result = await response.json();
     setWorkflowMessage(response.ok ? "Transaction completed" : result.detail || "Transaction failed");
+    return response.ok;
   };
 
   const authHeaders = (): HeadersInit =>
@@ -249,6 +325,13 @@ export default function App() {
       if (accountResponse.ok) setAccounts(await accountResponse.json());
       const salesResponse = await fetch(`${API}/api/sales`);
       if (salesResponse.ok) setSales(await salesResponse.json());
+      const paymentResponse = await fetch(`${API}/api/supplier-payments`);
+      if (paymentResponse.ok) {
+        const paymentData = await paymentResponse.json();
+        setSupplierPayments(paymentData.suppliers);
+      }
+      const analyticsResponse = await fetch(`${API}/api/analytics/dashboard`);
+      if (analyticsResponse.ok) setDashboardAnalytics(await analyticsResponse.json());
     } catch {
       setHealth(false);
     }
@@ -275,16 +358,29 @@ export default function App() {
     setSupplierSearch(search);
     if (!search.trim()) {
       setSupplierResults([]);
+      setSelectedSupplierId("");
+      setSupplierPaymentForm((current) => ({ ...current, supplier_id: "" }));
       return;
     }
     try {
       const response = await fetch(
         `${API}/api/suppliers?search=${encodeURIComponent(search.trim())}`,
       );
-      if (response.ok) setSupplierResults(await response.json());
-      else setSupplierResults([]);
+      if (response.ok) {
+        const results: Supplier[] = await response.json();
+        setSupplierResults(results);
+        const supplierId = results.length === 1 ? results[0].id : "";
+        setSelectedSupplierId(supplierId);
+        setSupplierPaymentForm((current) => ({ ...current, supplier_id: supplierId }));
+      } else {
+        setSupplierResults([]);
+        setSelectedSupplierId("");
+        setSupplierPaymentForm((current) => ({ ...current, supplier_id: "" }));
+      }
     } catch {
       setSupplierResults([]);
+      setSelectedSupplierId("");
+      setSupplierPaymentForm((current) => ({ ...current, supplier_id: "" }));
     }
   };
 
@@ -316,10 +412,44 @@ export default function App() {
     }
   };
 
+  const loadReconciliationSales = async (sessionDate: string) => {
+    try {
+      const response = await fetch(
+        `${API}/api/cash-close/summary?session_date=${encodeURIComponent(sessionDate)}`,
+      );
+      if (!response.ok) {
+        const result = await response.json();
+        setWorkflowMessage(result.detail || "Unable to load sales for this date");
+        return;
+      }
+      setReconciliationSales(await response.json());
+    } catch (error) {
+      setWorkflowMessage(error instanceof Error ? error.message : "Unable to load sales for this date");
+    }
+  };
+
+  const loadCashSessions = async () => {
+    try {
+      const response = await fetch(`${API}/api/cash-close`);
+      if (!response.ok) {
+        const result = await response.json();
+        setWorkflowMessage(result.detail || "Unable to load cash sessions");
+        return;
+      }
+      setCashSessions(await response.json());
+    } catch (error) {
+      setWorkflowMessage(error instanceof Error ? error.message : "Unable to load cash sessions");
+    }
+  };
+
   useEffect(() => {
     if (active === "Sync") loadSync();
     if (active === "Backup") loadBackups();
-  }, [active]);
+    if (active === "Reconciliation") {
+      loadReconciliationSales(reconciliationForm.session_date);
+      loadCashSessions();
+    }
+  }, [active, reconciliationForm.session_date]);
 
   const doLogin = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -396,6 +526,8 @@ export default function App() {
     }
     const created = await response.json();
     setMessage(`Supplier registered successfully with code ${created.code}`);
+    setSelectedSupplierId(created.id);
+    setSupplierPaymentForm((current) => ({ ...current, supplier_id: created.id }));
     setSupplierForm({
       name: "",
       phone: "",
@@ -407,6 +539,51 @@ export default function App() {
     await load();
   };
 
+  const recordSupplierPayment = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const supplierId = supplierPaymentForm.supplier_id || selectedSupplierId;
+    if (!supplierId) {
+      setWorkflowMessage("Select a supplier before recording a payment");
+      return;
+    }
+    const amountPaid = Math.round(Number(supplierPaymentForm.amount_paid) * 100);
+    const outstanding = Math.round(Number(supplierPaymentForm.outstanding) * 100);
+    if (amountPaid + outstanding <= 0) {
+      setWorkflowMessage("Enter a paid or outstanding amount greater than zero");
+      return;
+    }
+    try {
+      const response = await fetch(`${API}/api/supplier-payments`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({
+          supplier_id: supplierId,
+          payment_invoice_number: supplierPaymentForm.payment_invoice_number.trim(),
+          stock_invoice_number: supplierPaymentForm.stock_invoice_number.trim() || null,
+          amount_paid_minor: amountPaid,
+          outstanding_minor: outstanding,
+          payment_date: supplierPaymentForm.payment_date,
+        }),
+      });
+      const result = await response.json();
+      if (!response.ok) {
+        setWorkflowMessage(result.detail || "Unable to record supplier payment");
+        return;
+      }
+      setWorkflowMessage(`Payment ${result.payment_invoice_number} recorded`);
+      setSupplierPaymentForm((current) => ({
+        ...current,
+        payment_invoice_number: "",
+        stock_invoice_number: "",
+        amount_paid: "",
+        outstanding: "",
+      }));
+      await load();
+    } catch (error) {
+      setWorkflowMessage(error instanceof Error ? error.message : "Unable to record supplier payment");
+    }
+  };
+
   const runOcr = async (file: File) => {
     if (!token) {
       setMessage("Sign in before using OCR");
@@ -414,13 +591,21 @@ export default function App() {
     }
     const form = new FormData();
     form.append("file", file);
-    const response = await fetch(`${API}/api/ocr/invoice`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
-      body: form,
-    });
-    const result = await response.json();
-    setOcrText(response.ok ? result.text : result.detail || "OCR failed");
+    try {
+      const response = await fetch(`${API}/api/ocr/invoice`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+        body: form,
+      });
+      const result = await response.json();
+      if (!response.ok) {
+        setOcrText(result.detail || "OCR failed");
+        return;
+      }
+      setOcrText(result.text || "No text was recognized");
+    } catch (error) {
+      setOcrText(error instanceof Error ? error.message : "OCR request failed");
+    }
   };
 
   const scanBarcode = async () => {
@@ -484,6 +669,35 @@ export default function App() {
   }
 
   const modules: ModuleName[] = ["Dashboard", "Patients", "Suppliers", "Procurement", "POS", "Accounting", "Reconciliation", "Reports", "SMS", "Sync", "Backup", "OCR"];
+  const outstandingSupplierPayments = supplierPayments.filter((payment) => payment.outstanding_minor > 0);
+  const supplierPaymentRows = supplierPayments
+    .filter((payment) => !selectedSupplierId || payment.supplier_id === selectedSupplierId)
+    .filter((payment) => !showOutstandingOnly || payment.outstanding_minor > 0);
+  const selectedSupplier =
+    supplierResults.find((supplier) => supplier.id === selectedSupplierId) ??
+    suppliers.find((supplier) => supplier.id === selectedSupplierId);
+  const monthlySales = dashboardAnalytics?.monthly_sales ?? [];
+  const analyticsTotals = dashboardAnalytics?.totals_by_method ?? {
+    cash_minor: 0,
+    atm_minor: 0,
+    credit_minor: 0,
+    total_minor: 0,
+  };
+  const maximumMonthlySales = Math.max(1, ...monthlySales.map((row) => row.total_minor));
+  const cashPercent = analyticsTotals.total_minor
+    ? (analyticsTotals.cash_minor / analyticsTotals.total_minor) * 100
+    : 0;
+  const atmPercent = analyticsTotals.total_minor
+    ? (analyticsTotals.atm_minor / analyticsTotals.total_minor) * 100
+    : 0;
+  const salesPieBackground = analyticsTotals.total_minor
+    ? `conic-gradient(#26a69a 0 ${cashPercent}%, #4d96ff ${cashPercent}% ${cashPercent + atmPercent}%, #ff9f43 ${cashPercent + atmPercent}% 100%)`
+    : "#e4ece8";
+  const openingCashMinor = Math.round(Number(reconciliationForm.opening_cash || 0) * 100);
+  const countedCashMinor = Math.round(Number(reconciliationForm.counted_cash || 0) * 100);
+  const expenseMinor = Math.round(Number(reconciliationForm.expense || 0) * 100);
+  const expectedCashMinor = openingCashMinor + reconciliationSales.cash_minor - expenseMinor;
+  const cashVarianceMinor = countedCashMinor - expectedCashMinor;
 
   return (
     <main className="app">
@@ -548,13 +762,27 @@ export default function App() {
               <article><span>Patients</span><strong>{patients.length}</strong></article>
               <article><span>Suppliers</span><strong>{suppliers.length}</strong></article>
               <article><span>System</span><strong>{health ? "Online" : "Offline"}</strong></article>
+              <button
+                type="button"
+                className="outstanding-summary"
+                onClick={() => {
+                  setSelectedSupplierId("");
+                  setShowOutstandingOnly(true);
+                  setActive("Suppliers");
+                }}
+              >
+                <span>Supplier invoices outstanding</span>
+                <strong>{formatMinor(outstandingSupplierPayments.reduce((sum, payment) => sum + payment.outstanding_minor, 0))}</strong>
+                <small>{outstandingSupplierPayments.length} open payment records · View all</small>
+              </button>
             </div>
             <div className="analytics-grid">
               <article className="analytics-card">
                 <h3>Patient languages</h3>
                 <div className="language-bars">
                   {["African", "English", "Urdu", "Bengali", "Arabic", "Hindi"].map((language) => {
-                    const count = patients.filter((patient) => patient.primary_language === language).length;
+                    const count = dashboardAnalytics?.patient_language_counts[language] ??
+                      patients.filter((patient) => patient.primary_language === language).length;
                     return (
                       <div key={language}>
                         <span>{language}</span>
@@ -566,31 +794,37 @@ export default function App() {
                 </div>
               </article>
               <article className="analytics-card">
-                <h3>Sales by payment method</h3>
-                {[
-                  ["Cash", "#26a69a"],
-                  ["Card / ATM", "#4d96ff"],
-                  ["Credit", "#ff9f43"],
-                ].map(([label, color]) => {
-                  const count = sales.filter((sale) =>
-                    label === "Card / ATM"
-                      ? ["card", "bank"].includes(sale.payment_method)
-                      : sale.payment_method === label.toLowerCase()
-                  ).length;
-                  return (
-                    <div className="metric-row" key={label}>
-                      <span className="metric-dot" style={{ background: color }} />
-                      <span>{label}</span>
-                      <strong>{count}</strong>
-                    </div>
-                  );
-                })}
+                <h3>Sales by payment method · 12 months</h3>
+                <div className="pie-chart" aria-label="Sales distribution" style={{ background: salesPieBackground }} />
+                <div className="metric-row"><span className="metric-dot" style={{ background: "#26a69a" }} /><span>Cash</span><strong>{formatMinor(analyticsTotals.cash_minor)}</strong></div>
+                <div className="metric-row"><span className="metric-dot" style={{ background: "#4d96ff" }} /><span>ATM / Mada</span><strong>{formatMinor(analyticsTotals.atm_minor)}</strong></div>
+                <div className="metric-row"><span className="metric-dot" style={{ background: "#ff9f43" }} /><span>Credit</span><strong>{formatMinor(analyticsTotals.credit_minor)}</strong></div>
+                <p>Total sales: <strong>{formatMinor(analyticsTotals.total_minor)}</strong></p>
               </article>
               <article className="analytics-card">
-                <h3>Financial summary</h3>
-                <div className="pie-chart" aria-label="Sales distribution" />
-                <p>Actual sales: <strong>{sales.length}</strong></p>
-                <p>Average sale: <strong>{sales.length ? (sales.reduce((sum, sale) => sum + sale.total_minor, 0) / sales.length / 100).toFixed(2) : "0.00"}</strong></p>
+                <h3>Monthly sales · cash, ATM and credit</h3>
+                <div className="monthly-chart" aria-label="Monthly sales by payment type">
+                  {monthlySales.map((row) => (
+                    <div className="month-column" key={row.month} title={`${row.label}: ${formatMinor(row.total_minor)}`}>
+                      <div className="month-bars">
+                        <span className="month-bar cash" style={{ height: `${Math.max(1, (row.cash_minor / maximumMonthlySales) * 112)}px` }} />
+                        <span className="month-bar atm" style={{ height: `${Math.max(1, (row.atm_minor / maximumMonthlySales) * 112)}px` }} />
+                        <span className="month-bar credit" style={{ height: `${Math.max(1, (row.credit_minor / maximumMonthlySales) * 112)}px` }} />
+                      </div>
+                      <small>{row.label.slice(0, 3)}</small>
+                    </div>
+                  ))}
+                </div>
+                <div className="metric-row"><span>Credit sales · 12 months</span><strong>{formatMinor(analyticsTotals.credit_minor)}</strong></div>
+                <div className="metric-row"><span>ATM sales · 12 months</span><strong>{formatMinor(analyticsTotals.atm_minor)}</strong></div>
+              </article>
+              <article className="analytics-card">
+                <h3>Monthly average & 3-month projection</h3>
+                <p>12-month average: <strong>{formatMinor(dashboardAnalytics?.average_monthly_minor ?? 0)}</strong></p>
+                <p className="projection-row">Conservative: <strong>{formatMinor(dashboardAnalytics?.projections.conservative_minor ?? 0)}</strong></p>
+                <p className="projection-row">Expected: <strong>{formatMinor(dashboardAnalytics?.projections.expected_minor ?? 0)}</strong></p>
+                <p className="projection-row">Optimistic: <strong>{formatMinor(dashboardAnalytics?.projections.optimistic_minor ?? 0)}</strong></p>
+                <small>Estimates based on the latest 3 calendar months.</small>
               </article>
             </div>
           </section>
@@ -688,30 +922,91 @@ export default function App() {
                   {supplierResults.length === 0 && <p className="empty">No matching supplier</p>}
                 </div>
               )}
+              {selectedSupplier && (
+                <p className="selected-supplier-note">
+                  Showing payment records for <strong>{selectedSupplier.name}</strong>
+                </p>
+              )}
+              {showOutstandingOnly && (
+                <button type="button" className="secondary-button" onClick={() => setShowOutstandingOnly(false)}>
+                  Clear outstanding filter
+                </button>
+              )}
             </div>
             <div className="module-grid supplier-content">
-            <form className="card-form" onSubmit={registerSupplier}>
-              <h3>Register supplier</h3>
-              <label>Name<input required value={supplierForm.name} onChange={(e) => setSupplierForm({ ...supplierForm, name: e.target.value })} /></label>
-              <label>Phone 1<input required value={supplierForm.phone} onChange={(e) => setSupplierForm({ ...supplierForm, phone: e.target.value })} /></label>
-              <label>Phone 2<input value={supplierForm.phone_secondary} onChange={(e) => setSupplierForm({ ...supplierForm, phone_secondary: e.target.value })} /></label>
-              <label>VAT number<input value={supplierForm.vat_number} onChange={(e) => setSupplierForm({ ...supplierForm, vat_number: e.target.value })} /></label>
-              <label>Representative name<input value={supplierForm.representative_name} onChange={(e) => setSupplierForm({ ...supplierForm, representative_name: e.target.value })} /></label>
-              <label>Representative phone<input value={supplierForm.representative_phone} onChange={(e) => setSupplierForm({ ...supplierForm, representative_phone: e.target.value })} /></label>
-              <button>Register</button>
-            </form>
-            <div className="data-card">
-              <h3>Supplier directory</h3>
-              {suppliers.map((supplier) => (
-                <div className="data-row supplier-directory-row" key={supplier.id}>
-                  <strong>{supplier.name}</strong>
-                  <span>{supplier.code}</span>
-                  <span>{supplier.phone || "-"}</span>
-                  <span>{supplier.phone_secondary || "-"}</span>
-                  <span>VAT: {supplier.vat_number || "-"}</span>
+              <form className="card-form" onSubmit={registerSupplier}>
+                <h3>Register supplier</h3>
+                <label>Name<input required value={supplierForm.name} onChange={(e) => setSupplierForm({ ...supplierForm, name: e.target.value })} /></label>
+                <label>Phone 1<input required value={supplierForm.phone} onChange={(e) => setSupplierForm({ ...supplierForm, phone: e.target.value })} /></label>
+                <label>Phone 2<input value={supplierForm.phone_secondary} onChange={(e) => setSupplierForm({ ...supplierForm, phone_secondary: e.target.value })} /></label>
+                <label>VAT number<input value={supplierForm.vat_number} onChange={(e) => setSupplierForm({ ...supplierForm, vat_number: e.target.value })} /></label>
+                <label>Representative name<input value={supplierForm.representative_name} onChange={(e) => setSupplierForm({ ...supplierForm, representative_name: e.target.value })} /></label>
+                <label>Representative phone<input value={supplierForm.representative_phone} onChange={(e) => setSupplierForm({ ...supplierForm, representative_phone: e.target.value })} /></label>
+                <button>Register</button>
+              </form>
+              <div className="data-card">
+                <h3>Supplier directory</h3>
+                {suppliers.map((supplier) => (
+                  <div className="data-row supplier-directory-row" key={supplier.id}>
+                    <strong>{supplier.name}</strong>
+                    <span>{supplier.code}</span>
+                    <span>{supplier.phone || "-"}</span>
+                    <span>{supplier.phone_secondary || "-"}</span>
+                    <span>VAT: {supplier.vat_number || "-"}</span>
+                  </div>
+                ))}
+              </div>
+              <form className="card-form" onSubmit={recordSupplierPayment}>
+                <h3>Record supplier payment</h3>
+                <label>
+                  Supplier
+                  <select
+                    required
+                    value={supplierPaymentForm.supplier_id || selectedSupplierId}
+                    onChange={(event) => {
+                      setSelectedSupplierId(event.target.value);
+                      setSupplierPaymentForm({ ...supplierPaymentForm, supplier_id: event.target.value });
+                    }}
+                  >
+                    <option value="">Select a supplier</option>
+                    {suppliers.map((supplier) => (
+                      <option key={supplier.id} value={supplier.id}>{supplier.name} ({supplier.code})</option>
+                    ))}
+                  </select>
+                </label>
+                <label>Payment invoice number<input required value={supplierPaymentForm.payment_invoice_number} onChange={(event) => setSupplierPaymentForm({ ...supplierPaymentForm, payment_invoice_number: event.target.value })} /></label>
+                <label>Stock invoice number<input value={supplierPaymentForm.stock_invoice_number} onChange={(event) => setSupplierPaymentForm({ ...supplierPaymentForm, stock_invoice_number: event.target.value })} /></label>
+                <label>Paid amount<input type="number" min="0" step="0.01" required value={supplierPaymentForm.amount_paid} onChange={(event) => setSupplierPaymentForm({ ...supplierPaymentForm, amount_paid: event.target.value })} /></label>
+                <label>Outstanding amount<input type="number" min="0" step="0.01" required value={supplierPaymentForm.outstanding} onChange={(event) => setSupplierPaymentForm({ ...supplierPaymentForm, outstanding: event.target.value })} /></label>
+                <label>Payment date<input type="date" required value={supplierPaymentForm.payment_date} onChange={(event) => setSupplierPaymentForm({ ...supplierPaymentForm, payment_date: event.target.value })} /></label>
+                <button type="submit">Save payment</button>
+              </form>
+              <div className="data-card supplier-payment-history">
+                <div className="payment-history-heading">
+                  <h3>{selectedSupplier ? `${selectedSupplier.name} · payments` : "Supplier payments and balances"}</h3>
+                  <button type="button" className="secondary-button" onClick={() => setShowOutstandingOnly(!showOutstandingOnly)}>
+                    {showOutstandingOnly ? "Show all payments" : "Show outstanding only"}
+                  </button>
                 </div>
-              ))}
-            </div>
+                <div className="payment-totals">
+                  <span>Paid: <strong>{formatMinor(supplierPaymentRows.reduce((sum, payment) => sum + payment.amount_paid_minor, 0))}</strong></span>
+                  <span>Outstanding: <strong>{formatMinor(supplierPaymentRows.reduce((sum, payment) => sum + payment.outstanding_minor, 0))}</strong></span>
+                </div>
+                {supplierPaymentRows.length === 0 && <p className="empty">No matching supplier payment records</p>}
+                <div className="supplier-payment-list">
+                  {supplierPaymentRows.map((payment) => (
+                    <article className="supplier-payment-row" key={payment.id}>
+                      <div><span>Supplier</span><strong>{payment.supplier_name} ({payment.supplier_code})</strong></div>
+                      <div><span>Payment invoice</span><strong>{payment.payment_invoice_number}</strong></div>
+                      <div><span>Stock invoice</span><strong>{payment.stock_invoice_number || "—"}</strong></div>
+                      <div><span>Paid</span><strong>{formatMinor(payment.amount_paid_minor)}</strong></div>
+                      <div><span>Outstanding</span><strong className={payment.outstanding_minor > 0 ? "amount-due" : ""}>{formatMinor(payment.outstanding_minor)}</strong></div>
+                      <div><span>Payment date</span><strong>{new Date(`${payment.payment_date}T00:00:00`).toLocaleDateString()}</strong></div>
+                      <div><span>Recorded</span><strong>{new Date(payment.created_at).toLocaleString()}</strong></div>
+                    </article>
+                  ))}
+                </div>
+              </div>
             </div>
           </div>
         )}
@@ -1131,96 +1426,114 @@ export default function App() {
         )}
 
         {active === "Reconciliation" && (
-          <form
-            className="card-form wide-form"
-            onSubmit={(event) => {
-              event.preventDefault();
-              const openingCashMinor = Math.round(Number(reconciliationForm.opening_cash || "0") * 100);
-              const expectedCashMinor = Math.round(Number(reconciliationForm.expected_cash || "0") * 100);
-              const countedCashMinor = Math.round(Number(reconciliationForm.counted_cash || "0") * 100);
-              postWorkflow("/api/cash-close", {
-                session_date: reconciliationForm.session_date,
-                opening_cash_minor: openingCashMinor,
-                expected_cash_minor: expectedCashMinor,
-                counted_cash_minor: countedCashMinor,
-              });
-            }}
-          >
-            <h3>Close cash session</h3>
-            <div className="form-grid">
-              <label>
-                Session date
-                <input
-                  type="date"
-                  required
-                  value={reconciliationForm.session_date}
-                  onChange={(e) => setReconciliationForm({ ...reconciliationForm, session_date: e.target.value })}
-                />
-              </label>
-              <label>
-                Opening cash
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  required
-                  value={reconciliationForm.opening_cash}
-                  onChange={(e) => setReconciliationForm({ ...reconciliationForm, opening_cash: e.target.value })}
-                />
-              </label>
-              <label>
-                Expected cash
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  required
-                  value={reconciliationForm.expected_cash}
-                  onChange={(e) => setReconciliationForm({ ...reconciliationForm, expected_cash: e.target.value })}
-                />
-              </label>
-              <label>
-                Counted cash
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  required
-                  value={reconciliationForm.counted_cash}
-                  onChange={(e) => setReconciliationForm({ ...reconciliationForm, counted_cash: e.target.value })}
-                />
-              </label>
-              <label>
-                ATM / Mada sale
-                <input type="number" min="0" step="0.01" value={reconciliationForm.atm_sale} onChange={(e) => setReconciliationForm({ ...reconciliationForm, atm_sale: e.target.value })} />
-              </label>
-              <label>
-                Credit sale
-                <input type="number" min="0" step="0.01" value={reconciliationForm.credit_sale} onChange={(e) => setReconciliationForm({ ...reconciliationForm, credit_sale: e.target.value })} />
-              </label>
-              <label>
-                Expense
-                <input type="number" min="0" step="0.01" value={reconciliationForm.expense} onChange={(e) => setReconciliationForm({ ...reconciliationForm, expense: e.target.value })} />
-              </label>
-              <label>
-                Expense description
-                <input value={reconciliationForm.expense_description} onChange={(e) => setReconciliationForm({ ...reconciliationForm, expense_description: e.target.value })} placeholder="Short description" />
-              </label>
-            </div>
-            <p className="form-message">
-              Total sale: {(
-                Number(reconciliationForm.counted_cash || 0) +
-                Number(reconciliationForm.atm_sale || 0) +
-                Number(reconciliationForm.credit_sale || 0)
-              ).toFixed(2)}
-            </p>
-            {reconciliationForm.expected_cash && reconciliationForm.counted_cash && (
-              <p className="form-message">
-                Cash variance: {(Number(reconciliationForm.counted_cash) - Number(reconciliationForm.expected_cash)).toFixed(2)}
-              </p>
-            )}
-            <button type="submit">Close session</button>
-          </form>
+          <>
+            <section className="data-card">
+              <h3>Sales for {reconciliationForm.session_date}</h3>
+              <div className="cards reconciliation-totals">
+                <article><span>Cash sale</span><strong>{formatMinor(reconciliationSales.cash_minor)}</strong></article>
+                <article><span>ATM sale</span><strong>{formatMinor(reconciliationSales.atm_minor)}</strong></article>
+                <article><span>Credit sale</span><strong>{formatMinor(reconciliationSales.credit_minor)}</strong></article>
+                <article><span>Total sale</span><strong>{formatMinor(reconciliationSales.total_sale_minor)}</strong></article>
+              </div>
+            </section>
+            <form
+              className="card-form wide-form"
+              onSubmit={async (event) => {
+                event.preventDefault();
+                const saved = await postWorkflow("/api/cash-close", {
+                  session_date: reconciliationForm.session_date,
+                  opening_cash_minor: openingCashMinor,
+                  counted_cash_minor: countedCashMinor,
+                  expense_minor: expenseMinor,
+                  expense_description: reconciliationForm.expense_description || null,
+                });
+                if (saved) await loadCashSessions();
+              }}
+            >
+              <h3>Close cash session</h3>
+              <div className="form-grid">
+                <label>
+                  Session date
+                  <input
+                    type="date"
+                    required
+                    value={reconciliationForm.session_date}
+                    onChange={(e) => setReconciliationForm({ ...reconciliationForm, session_date: e.target.value })}
+                  />
+                </label>
+                <label>
+                  Opening cash
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    required
+                    value={reconciliationForm.opening_cash}
+                    onChange={(e) => setReconciliationForm({ ...reconciliationForm, opening_cash: e.target.value })}
+                  />
+                </label>
+                <label>
+                  Counted cash
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    required
+                    value={reconciliationForm.counted_cash}
+                    onChange={(e) => setReconciliationForm({ ...reconciliationForm, counted_cash: e.target.value })}
+                  />
+                </label>
+                <label>
+                  Expense
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={reconciliationForm.expense}
+                    onChange={(e) => setReconciliationForm({ ...reconciliationForm, expense: e.target.value })}
+                  />
+                </label>
+                <label className="expense-description">
+                  Expense description
+                  <input
+                    value={reconciliationForm.expense_description}
+                    onChange={(e) => setReconciliationForm({ ...reconciliationForm, expense_description: e.target.value })}
+                    placeholder="Short description"
+                  />
+                </label>
+              </div>
+              <div className="reconciliation-balance">
+                <p>Expected cash: <strong>{formatMinor(expectedCashMinor)}</strong></p>
+                <p>Cash balance: <strong>{formatMinor(countedCashMinor)}</strong></p>
+                <p>Cash variance: <strong>{formatMinor(cashVarianceMinor)}</strong></p>
+                <p>ATM balance: <strong>{formatMinor(reconciliationSales.atm_minor)}</strong></p>
+              </div>
+              <button type="submit">Close session</button>
+            </form>
+            <section className="data-card cash-session-history">
+              <h3>Reconciliation history</h3>
+              {cashSessions.length === 0 ? (
+                <p className="empty">No cash sessions have been closed.</p>
+              ) : (
+                <div className="supplier-payment-list">
+                  {cashSessions.map((session) => (
+                    <article className="supplier-payment-row" key={session.id}>
+                      <div><span>Date</span><strong>{session.session_date}</strong></div>
+                      <div><span>Total sale</span><strong>{formatMinor(session.total_sale_minor)}</strong></div>
+                      <div><span>Cash balance</span><strong>{formatMinor(session.counted_cash_minor)}</strong></div>
+                      <div><span>Variance</span><strong>{formatMinor(session.variance_minor)}</strong></div>
+                      <div><span>Expense</span><strong>{formatMinor(session.expense_minor)}</strong></div>
+                      <div><span>ATM balance</span><strong>{formatMinor(session.atm_balance_minor)}</strong></div>
+                      <div><span>Status</span><strong>{session.status}</strong></div>
+                      {session.expense_description && (
+                        <div><span>Expense details</span><strong>{session.expense_description}</strong></div>
+                      )}
+                    </article>
+                  ))}
+                </div>
+              )}
+            </section>
+          </>
         )}
 
         {active === "SMS" && (

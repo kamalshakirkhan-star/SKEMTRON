@@ -4,7 +4,7 @@ from fastapi.testclient import TestClient
 
 from app.database import SessionLocal
 from app.main import app
-from app.models import PurchaseInvoice, PurchaseInvoiceLine, Supplier
+from app.models import PurchaseInvoice, PurchaseInvoiceLine, Supplier, SupplierPayment
 
 
 def test_supplier_and_procurement_invoice():
@@ -110,5 +110,49 @@ def test_supplier_profile_code_search_and_exact_match():
     assert all(item["id"] != supplier_id for item in partial_match.json())
 
     with SessionLocal() as db:
+        db.query(Supplier).filter(Supplier.id == uuid.UUID(supplier_id)).delete()
+        db.commit()
+
+
+def test_supplier_payment_history_returns_invoice_details_and_totals():
+    client = TestClient(app)
+    supplier = client.post(
+        "/api/suppliers",
+        json={"name": "Payment Test Supplier"},
+    )
+    assert supplier.status_code == 201
+    supplier_id = supplier.json()["id"]
+
+    payment = client.post(
+        "/api/supplier-payments",
+        json={
+            "supplier_id": supplier_id,
+            "payment_invoice_number": "PAY-TEST-1",
+            "stock_invoice_number": "STOCK-TEST-1",
+            "amount_paid_minor": 12500,
+            "outstanding_minor": 7500,
+            "payment_date": "2026-12-16",
+        },
+    )
+    assert payment.status_code == 201
+
+    history = client.get("/api/supplier-payments", params={"supplier_id": supplier_id})
+    assert history.status_code == 200
+    body = history.json()
+    assert body["totals"] == {"paid_minor": 12500, "outstanding_minor": 7500}
+    assert len(body["suppliers"]) == 1
+    record = body["suppliers"][0]
+    assert record["id"] == payment.json()["id"]
+    assert record["supplier_id"] == supplier_id
+    assert record["supplier_name"] == "Payment Test Supplier"
+    assert record["payment_invoice_number"] == "PAY-TEST-1"
+    assert record["stock_invoice_number"] == "STOCK-TEST-1"
+    assert record["amount_paid_minor"] == 12500
+    assert record["outstanding_minor"] == 7500
+    assert record["payment_date"] == "2026-12-16"
+    assert record["created_at"]
+
+    with SessionLocal() as db:
+        db.query(SupplierPayment).filter(SupplierPayment.id == uuid.UUID(payment.json()["id"])).delete()
         db.query(Supplier).filter(Supplier.id == uuid.UUID(supplier_id)).delete()
         db.commit()

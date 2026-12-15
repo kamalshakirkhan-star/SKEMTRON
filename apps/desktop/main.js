@@ -72,6 +72,17 @@ function startLocalApi() {
     SKEMTRON_DATABASE_URL: `sqlite:///${databasePath}`,
     SKEMTRON_ENVIRONMENT: "local",
   };
+  if (app.isPackaged) {
+    const tesseractDirectory = path.join(process.resourcesPath, "tesseract-runtime");
+    environment.SKEMTRON_TESSERACT_CMD = path.join(tesseractDirectory, "tesseract.exe");
+    environment.TESSDATA_PREFIX = path.join(tesseractDirectory, "tessdata");
+  } else {
+    const localTesseract = path.join(process.env.ProgramFiles || "C:\\Program Files", "Tesseract-OCR");
+    if (fs.existsSync(path.join(localTesseract, "tesseract.exe"))) {
+      environment.SKEMTRON_TESSERACT_CMD = path.join(localTesseract, "tesseract.exe");
+      environment.TESSDATA_PREFIX = path.join(localTesseract, "tessdata");
+    }
+  }
 
   const logsDirectory = path.join(app.getPath("userData"), "logs");
   fs.mkdirSync(logsDirectory, { recursive: true });

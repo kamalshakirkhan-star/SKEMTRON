@@ -20,6 +20,14 @@
       {
         "from": "backend-runtime",
         "to": "backend-runtime"
+      },
+      {
+        "from": "tesseract-runtime",
+        "to": "tesseract-runtime"
+      },
+      {
+        "from": "third-party-licenses",
+        "to": "third-party-licenses"
       }
     ],
     "win": {
