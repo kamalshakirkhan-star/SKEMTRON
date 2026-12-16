@@ -110,6 +110,72 @@ class PurchaseInvoiceResponse(BaseModel):
     posted_at: datetime | None
 
 
+class MedicineFields(BaseModel):
+    brand_name: str = Field(min_length=1, max_length=250)
+    generic_name: str | None = Field(default=None, max_length=250)
+    active_ingredient: str | None = Field(default=None, max_length=250)
+    strength: str | None = Field(default=None, max_length=100)
+    dosage_form: str | None = Field(default=None, max_length=100)
+    pack_size: str | None = Field(default=None, max_length=100)
+    manufacturer: str | None = Field(default=None, max_length=200)
+
+
+class MedicineCreate(MedicineFields):
+    pass
+
+
+class MedicineUpdate(BaseModel):
+    brand_name: str | None = Field(default=None, min_length=1, max_length=250)
+    generic_name: str | None = Field(default=None, max_length=250)
+    active_ingredient: str | None = Field(default=None, max_length=250)
+    strength: str | None = Field(default=None, max_length=100)
+    dosage_form: str | None = Field(default=None, max_length=100)
+    pack_size: str | None = Field(default=None, max_length=100)
+    manufacturer: str | None = Field(default=None, max_length=200)
+
+
+class MedicineImportRequest(BaseModel):
+    records: list[dict[str, object]] = Field(max_length=10_000)
+
+
+class MedicineResponse(MedicineFields):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    created_at: datetime
+    updated_at: datetime
+
+
+class PurchaseOrderLineCreate(BaseModel):
+    medicine_id: uuid.UUID
+    quantity_packs: int = Field(gt=0, le=1_000_000)
+
+
+class PurchaseOrderCreate(BaseModel):
+    lines: list[PurchaseOrderLineCreate] = Field(min_length=1, max_length=500)
+
+
+class PurchaseOrderLineResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    medicine_id: uuid.UUID | None
+    brand_name: str
+    generic_name: str | None
+    pack_size: str | None
+    quantity_packs: int
+
+
+class PurchaseOrderResponse(BaseModel):
+    id: uuid.UUID
+    order_number: str
+    status: str
+    created_at: datetime
+    updated_at: datetime
+    total_packs: int
+    lines: list[PurchaseOrderLineResponse]
+
+
 class SaleLineCreate(BaseModel):
     description: str = Field(min_length=1, max_length=500)
     quantity: int = Field(gt=0, le=1_000_000)

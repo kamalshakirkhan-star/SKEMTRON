@@ -28,10 +28,13 @@ from fastapi import Depends, FastAPI, HTTPException, Query, status, UploadFile, 
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, FileResponse
 from openpyxl import Workbook
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 from sqlalchemy import or_, func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from pydantic import ValidationError
 
 from app.config import settings
 from app.database import Base, engine, get_db, SessionLocal
@@ -48,9 +51,12 @@ from app.models import (
     UserRole,
     JournalEntry,
     JournalLine,
+    Medicine,
     Patient,
     PurchaseInvoice,
     PurchaseInvoiceLine,
+    PurchaseOrder,
+    PurchaseOrderLine,
     Sale,
     SaleLine,
     Supplier,
@@ -78,10 +84,21 @@ from app.schemas import (
     LoginResponse,
     JournalEntryCreate,
     JournalEntryResponse,
+    MedicineCreate,
+    MedicineImportRequest,
+    MedicineResponse,
+    MedicineUpdate,
+    PurchaseOrderCreate,
+    PurchaseOrderResponse,
     SupplierCreate,
     SupplierResponse,
     SupplierPaymentCreate,
     SupplierPaymentResponse,
+)
+from app.medicine_import import (
+    MAX_FILE_BYTES,
+    MedicineFileError,
+    extract_medicines,
 )
 
 BUSINESS_TIMEZONE = ZoneInfo("Asia/Riyadh")
@@ -104,6 +121,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         *settings.cors_origins,
+        "http://127.0.0.1:5173",
         "http://127.0.0.1:4174",
         "http://localhost:4174",
     ],
@@ -332,22 +350,24 @@ def list_suppliers(
     if search:
         term = search.strip()
         normalized_phone = "".join(character for character in term if character.isdigit())
-        phone_filter = normalized_phone if normalized_phone else term
-        phone_matches = db.query(Supplier).filter(
-            or_(Supplier.phone.is_not(None), Supplier.phone_secondary.is_not(None))
-        ).all()
         matching_ids = []
-        for supplier_record in phone_matches:
-            for phone in (supplier_record.phone, supplier_record.phone_secondary):
-                normalized = "".join(character for character in (phone or "") if character.isdigit())
-                if normalized and normalized == phone_filter:
-                    matching_ids.append(supplier_record.id)
-                    break
+        if len(normalized_phone) >= 4:
+            phone_matches = db.query(Supplier).filter(
+                or_(Supplier.phone.is_not(None), Supplier.phone_secondary.is_not(None))
+            ).all()
+            for supplier_record in phone_matches:
+                for phone in (supplier_record.phone, supplier_record.phone_secondary):
+                    normalized = "".join(character for character in (phone or "") if character.isdigit())
+                    if normalized_phone in normalized:
+                        matching_ids.append(supplier_record.id)
+                        break
+        escaped_term = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        partial_term = f"%{escaped_term}%"
         query = query.filter(
             or_(
-                func.lower(Supplier.code) == term.lower(),
-                func.lower(Supplier.name) == term.lower(),
-                func.lower(Supplier.vat_number) == term.lower(),
+                Supplier.code.ilike(partial_term, escape="\\"),
+                Supplier.name.ilike(partial_term, escape="\\"),
+                Supplier.vat_number.ilike(partial_term, escape="\\"),
                 Supplier.id.in_(matching_ids),
             )
         )
@@ -358,9 +378,36 @@ def list_suppliers(
 def create_supplier_payment(payload: SupplierPaymentCreate, db: Session = Depends(get_db)):
     if not db.get(Supplier, payload.supplier_id):
         raise HTTPException(status_code=404, detail="Supplier not found")
-    payment = SupplierPayment(**payload.model_dump())
+    payment_invoice_number = payload.payment_invoice_number.strip()
+    existing = db.query(SupplierPayment).filter(
+        SupplierPayment.supplier_id == payload.supplier_id,
+        func.lower(SupplierPayment.payment_invoice_number) == payment_invoice_number.lower(),
+    ).first()
+    if existing:
+        raise HTTPException(
+            status_code=409,
+            detail="This payment invoice number has already been used for this supplier",
+        )
+
+    payment = SupplierPayment(
+        **payload.model_dump(exclude={"payment_invoice_number"}),
+        payment_invoice_number=payment_invoice_number,
+    )
     db.add(payment)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        duplicate = db.query(SupplierPayment).filter(
+            SupplierPayment.supplier_id == payload.supplier_id,
+            func.lower(SupplierPayment.payment_invoice_number) == payment_invoice_number.lower(),
+        ).first()
+        if duplicate:
+            raise HTTPException(
+                status_code=409,
+                detail="This payment invoice number has already been used for this supplier",
+            ) from exc
+        raise
     db.refresh(payment)
     return payment
 
@@ -404,6 +451,555 @@ def list_supplier_payments(
             for payment in payments
         ],
     }
+
+
+def normalized_medicine_value(value: str | None) -> str:
+    return " ".join((value or "").casefold().split())
+
+
+def medicine_dedupe_key(values: dict[str, str | None]) -> str:
+    identity = "\x1f".join(
+        normalized_medicine_value(values.get(field))
+        for field in (
+            "brand_name",
+            "generic_name",
+            "active_ingredient",
+            "strength",
+            "dosage_form",
+            "pack_size",
+        )
+    )
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
+def cleaned_medicine_values(values: dict[str, str | None]) -> dict[str, str | None]:
+    return {
+        key: value.strip() if isinstance(value, str) and value.strip() else None
+        for key, value in values.items()
+    }
+
+
+def _existing_medicine_keys(db: Session, keys: set[str]) -> set[str]:
+    existing: set[str] = set()
+    key_list = list(keys)
+    for start in range(0, len(key_list), 500):
+        batch = key_list[start : start + 500]
+        existing.update(
+            row[0]
+            for row in db.query(Medicine.dedupe_key)
+            .filter(Medicine.dedupe_key.in_(batch))
+            .all()
+        )
+    return existing
+
+
+def _make_medicine_workbook(title: str, details: list[str], headers: list[str], rows: list[list[object]]):
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Purchase Order" if title == "Purchase Order" else "Medicine Database"
+    thin_border = Border(
+        left=Side(style="thin", color="B8C6C1"),
+        right=Side(style="thin", color="B8C6C1"),
+        top=Side(style="thin", color="B8C6C1"),
+        bottom=Side(style="thin", color="B8C6C1"),
+    )
+    title_row = sheet.cell(row=1, column=1, value=title)
+    if len(headers) > 1:
+        sheet.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(headers))
+    title_row.font = Font(name="Times New Roman", size=12, bold=True, color="173F35")
+    title_row.alignment = Alignment(horizontal="center", vertical="center")
+    sheet.row_dimensions[1].height = 26
+
+    for offset, detail in enumerate(details, start=2):
+        cell = sheet.cell(row=offset, column=1, value=detail)
+        cell.font = Font(name="Times New Roman", size=11)
+        cell.alignment = Alignment(vertical="center", wrap_text=True)
+        if len(headers) > 1:
+            sheet.merge_cells(start_row=offset, start_column=1, end_row=offset, end_column=len(headers))
+    header_row = len(details) + 2
+    for column, header in enumerate(headers, start=1):
+        cell = sheet.cell(row=header_row, column=column, value=header)
+        cell.font = Font(name="Times New Roman", size=11, bold=True)
+        cell.fill = PatternFill(fill_type="solid", fgColor="E7F1EC")
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = thin_border
+    sheet.row_dimensions[header_row].height = 30
+
+    for row_index, values in enumerate(rows, start=header_row + 1):
+        for column, value in enumerate(values, start=1):
+            cell = sheet.cell(row=row_index, column=column, value=value)
+            cell.font = Font(name="Times New Roman", size=11)
+            cell.alignment = Alignment(
+                horizontal="center" if column == 1 or column == len(headers) else "left",
+                vertical="center",
+                wrap_text=True,
+            )
+            cell.border = thin_border
+        sheet.row_dimensions[row_index].height = 30
+
+    for column in range(1, len(headers) + 1):
+        max_width = len(str(headers[column - 1]))
+        for row_index in range(header_row + 1, header_row + 1 + len(rows)):
+            value = sheet.cell(row=row_index, column=column).value
+            max_width = max(max_width, max((len(line) for line in str(value or "").splitlines()), default=0))
+        sheet.column_dimensions[sheet.cell(row=header_row, column=column).column_letter].width = min(
+            55, max(12, max_width + 3)
+        )
+    sheet.freeze_panes = f"A{header_row + 1}"
+    sheet.sheet_properties.pageSetUpPr.fitToPage = True
+    sheet.page_setup.fitToWidth = 1
+    sheet.page_setup.fitToHeight = 0
+    sheet.page_setup.orientation = "landscape"
+    return workbook
+
+
+def _workbook_response(workbook: Workbook, filename: str) -> StreamingResponse:
+    output = BytesIO()
+    workbook.save(output)
+    output.seek(0)
+    return StreamingResponse(
+        output,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/medicines", response_model=list[MedicineResponse])
+def list_medicines(
+    search: str | None = Query(default=None, max_length=200),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist", "Accountant")),
+):
+    query = db.query(Medicine)
+    if search and search.strip():
+        term = search.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{term}%"
+        query = query.filter(
+            or_(
+                Medicine.brand_name.ilike(pattern, escape="\\"),
+                Medicine.generic_name.ilike(pattern, escape="\\"),
+                Medicine.active_ingredient.ilike(pattern, escape="\\"),
+                Medicine.strength.ilike(pattern, escape="\\"),
+                Medicine.dosage_form.ilike(pattern, escape="\\"),
+                Medicine.pack_size.ilike(pattern, escape="\\"),
+                Medicine.manufacturer.ilike(pattern, escape="\\"),
+            )
+        )
+    return query.order_by(Medicine.brand_name.asc()).offset(offset).limit(limit).all()
+
+
+@app.post(
+    "/api/medicines",
+    response_model=MedicineResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_medicine(
+    payload: MedicineCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist")),
+):
+    values = cleaned_medicine_values(payload.model_dump())
+    if not values["brand_name"]:
+        raise HTTPException(status_code=422, detail="Medicine name is required")
+    dedupe_key = medicine_dedupe_key(values)
+    if db.query(Medicine.id).filter(Medicine.dedupe_key == dedupe_key).first():
+        raise HTTPException(status_code=409, detail="This medicine already exists in the database")
+    medicine = Medicine(**values, dedupe_key=dedupe_key)
+    db.add(medicine)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="This medicine already exists in the database") from exc
+    db.refresh(medicine)
+    return medicine
+
+
+@app.patch("/api/medicines/{medicine_id}", response_model=MedicineResponse)
+def update_medicine(
+    medicine_id: uuid.UUID,
+    payload: MedicineUpdate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist")),
+):
+    medicine = db.get(Medicine, medicine_id)
+    if not medicine:
+        raise HTTPException(status_code=404, detail="Medicine not found")
+    values = {
+        key: value
+        for key, value in payload.model_dump(exclude_unset=True).items()
+    }
+    values = cleaned_medicine_values(values)
+    merged = {
+        field: values.get(field, getattr(medicine, field))
+        for field in (
+            "brand_name",
+            "generic_name",
+            "active_ingredient",
+            "strength",
+            "dosage_form",
+            "pack_size",
+            "manufacturer",
+        )
+    }
+    if not merged["brand_name"]:
+        raise HTTPException(status_code=422, detail="Medicine name is required")
+    dedupe_key = medicine_dedupe_key(merged)
+    duplicate = db.query(Medicine.id).filter(
+        Medicine.dedupe_key == dedupe_key,
+        Medicine.id != medicine.id,
+    ).first()
+    if duplicate:
+        raise HTTPException(status_code=409, detail="Another medicine already has these details")
+    for key, value in values.items():
+        setattr(medicine, key, value)
+    medicine.dedupe_key = dedupe_key
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Another medicine already has these details") from exc
+    db.refresh(medicine)
+    return medicine
+
+
+@app.delete("/api/medicines/{medicine_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_medicine(
+    medicine_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist")),
+):
+    medicine = db.get(Medicine, medicine_id)
+    if not medicine:
+        raise HTTPException(status_code=404, detail="Medicine not found")
+    order_lines = db.query(PurchaseOrderLine).filter(
+        PurchaseOrderLine.medicine_id == medicine.id
+    ).count()
+    if order_lines:
+        raise HTTPException(
+            status_code=409,
+            detail="This medicine is in a saved purchase order. Remove it from the order before deleting it.",
+        )
+    db.delete(medicine)
+    db.commit()
+
+
+@app.post("/api/medicines/import/preview")
+async def preview_medicine_import(
+    files: list[UploadFile] = File(...),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist")),
+):
+    if len(files) > 20:
+        raise HTTPException(status_code=413, detail="Select no more than 20 files at a time")
+    uploads: list[tuple[str, bytes]] = []
+    total_bytes = 0
+    for file in files:
+        filename = file.filename or "unnamed"
+        content = await file.read(MAX_FILE_BYTES + 1)
+        if len(content) > MAX_FILE_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"{filename} exceeds the 15 MB per-file upload limit",
+            )
+        total_bytes += len(content)
+        if total_bytes > 25 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="The combined upload size exceeds 25 MB")
+        uploads.append((filename, content))
+
+    try:
+        extraction = extract_medicines(uploads)
+    except MedicineFileError as exc:
+        raise HTTPException(status_code=415, detail=str(exc)) from exc
+
+    keys = {medicine_dedupe_key(record) for record in extraction.records}
+    existing_keys = _existing_medicine_keys(db, keys)
+    seen = set(existing_keys)
+    records = []
+    duplicate_count = 0
+    for record in extraction.records:
+        key = medicine_dedupe_key(record)
+        duplicate = key in seen
+        if duplicate:
+            duplicate_count += 1
+        seen.add(key)
+        records.append({**record, "duplicate": duplicate})
+    return {
+        "records": records,
+        "rows_read": len(extraction.records) + extraction.skipped,
+        "skipped": extraction.skipped,
+        "duplicates": duplicate_count,
+        "failed": len(extraction.failures),
+        "failures": extraction.failures,
+    }
+
+
+@app.post("/api/medicines/import")
+def import_medicine_records(
+    payload: MedicineImportRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist")),
+):
+    skipped = 0
+    duplicate_count = 0
+    failed = 0
+    errors = []
+    valid_records: list[dict[str, str | None]] = []
+    for index, record in enumerate(payload.records, start=1):
+        if not str(record.get("brand_name") or "").strip():
+            skipped += 1
+            continue
+        try:
+            values = cleaned_medicine_values(MedicineCreate.model_validate(record).model_dump())
+        except ValidationError as exc:
+            failed += 1
+            errors.append({"record": index, "error": exc.errors()[0]["msg"]})
+            continue
+        valid_records.append(values)
+
+    record_keys = {medicine_dedupe_key(record) for record in valid_records}
+    existing_keys = _existing_medicine_keys(db, record_keys)
+    seen_keys = set(existing_keys)
+    imported = 0
+    for values in valid_records:
+        key = medicine_dedupe_key(values)
+        if key in seen_keys:
+            duplicate_count += 1
+            continue
+        seen_keys.add(key)
+        db.add(Medicine(**values, dedupe_key=key))
+        imported += 1
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="The medicine database changed during import. Preview the file again and retry.",
+        ) from exc
+    return {
+        "imported": imported,
+        "skipped": skipped,
+        "duplicates": duplicate_count,
+        "failed": failed,
+        "errors": errors,
+    }
+
+
+@app.get("/api/medicines/export.xlsx")
+def export_medicine_database(
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist", "Accountant")),
+):
+    medicines = db.query(Medicine).order_by(Medicine.brand_name.asc()).all()
+    rows = [
+        [
+            medicine.brand_name,
+            medicine.generic_name or "",
+            medicine.active_ingredient or "",
+            medicine.strength or "",
+            medicine.dosage_form or "",
+            medicine.pack_size or "",
+            medicine.manufacturer or "",
+        ]
+        for medicine in medicines
+    ]
+    workbook = _make_medicine_workbook(
+        "Medicine Database",
+        [f"Generated: {datetime.now(BUSINESS_TIMEZONE).strftime('%Y-%m-%d %H:%M %Z')}"],
+        [
+            "Brand name",
+            "Generic name",
+            "Active ingredient",
+            "Strength",
+            "Dosage form",
+            "Pack size",
+            "Manufacturer",
+        ],
+        rows,
+    )
+    return _workbook_response(workbook, "skemtron-medicine-database.xlsx")
+
+
+def _purchase_order_payload(db: Session, order: PurchaseOrder) -> dict[str, object]:
+    lines = (
+        db.query(PurchaseOrderLine)
+        .filter(PurchaseOrderLine.purchase_order_id == order.id)
+        .order_by(PurchaseOrderLine.brand_name.asc())
+        .all()
+    )
+    return {
+        "id": order.id,
+        "order_number": order.order_number,
+        "status": order.status,
+        "created_at": order.created_at,
+        "updated_at": order.updated_at,
+        "total_packs": sum(line.quantity_packs for line in lines),
+        "lines": lines,
+    }
+
+
+def _purchase_order_lines(db: Session, payload: PurchaseOrderCreate) -> list[PurchaseOrderLine]:
+    quantities: dict[uuid.UUID, int] = {}
+    for line in payload.lines:
+        quantities[line.medicine_id] = quantities.get(line.medicine_id, 0) + line.quantity_packs
+        if quantities[line.medicine_id] > 1_000_000:
+            raise HTTPException(status_code=422, detail="Combined medicine quantity is too large")
+    medicines = {
+        medicine.id: medicine
+        for medicine in db.query(Medicine).filter(Medicine.id.in_(quantities)).all()
+    }
+    if len(medicines) != len(quantities):
+        raise HTTPException(status_code=404, detail="One or more selected medicines no longer exist")
+    return [
+        PurchaseOrderLine(
+            medicine_id=medicine_id,
+            brand_name=medicines[medicine_id].brand_name,
+            generic_name=medicines[medicine_id].generic_name,
+            pack_size=medicines[medicine_id].pack_size,
+            quantity_packs=quantity,
+        )
+        for medicine_id, quantity in quantities.items()
+    ]
+
+
+@app.get("/api/purchase-orders", response_model=list[PurchaseOrderResponse])
+def list_purchase_orders(
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist", "Accountant")),
+):
+    orders = db.query(PurchaseOrder).order_by(PurchaseOrder.updated_at.desc()).limit(500).all()
+    return [_purchase_order_payload(db, order) for order in orders]
+
+
+@app.get("/api/purchase-orders/{order_id}", response_model=PurchaseOrderResponse)
+def get_purchase_order(
+    order_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist", "Accountant")),
+):
+    order = db.get(PurchaseOrder, order_id)
+    if not order:
+        raise HTTPException(status_code=404, detail="Purchase order not found")
+    return _purchase_order_payload(db, order)
+
+
+@app.post(
+    "/api/purchase-orders",
+    response_model=PurchaseOrderResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_purchase_order(
+    payload: PurchaseOrderCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist", "Accountant")),
+):
+    order = PurchaseOrder(
+        order_number=f"PO-{datetime.now(BUSINESS_TIMEZONE):%Y%m%d}-{uuid.uuid4().hex[:8].upper()}",
+        status="draft",
+    )
+    db.add(order)
+    db.flush()
+    lines = _purchase_order_lines(db, payload)
+    for line in lines:
+        line.purchase_order_id = order.id
+    db.add_all(lines)
+    db.commit()
+    db.refresh(order)
+    return _purchase_order_payload(db, order)
+
+
+@app.put("/api/purchase-orders/{order_id}", response_model=PurchaseOrderResponse)
+def update_purchase_order(
+    order_id: uuid.UUID,
+    payload: PurchaseOrderCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist", "Accountant")),
+):
+    order = db.get(PurchaseOrder, order_id)
+    if not order:
+        raise HTTPException(status_code=404, detail="Purchase order not found")
+    if order.status != "draft":
+        raise HTTPException(status_code=409, detail="Only draft purchase orders can be changed")
+    new_lines = _purchase_order_lines(db, payload)
+    db.query(PurchaseOrderLine).filter(
+        PurchaseOrderLine.purchase_order_id == order.id
+    ).delete(synchronize_session=False)
+    order.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    db.add_all(
+        [
+            PurchaseOrderLine(
+                purchase_order_id=order.id,
+                medicine_id=line.medicine_id,
+                brand_name=line.brand_name,
+                generic_name=line.generic_name,
+                pack_size=line.pack_size,
+                quantity_packs=line.quantity_packs,
+            )
+            for line in new_lines
+        ]
+    )
+    db.commit()
+    db.refresh(order)
+    return _purchase_order_payload(db, order)
+
+
+@app.delete("/api/purchase-orders/{order_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_purchase_order(
+    order_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist", "Accountant")),
+):
+    order = db.get(PurchaseOrder, order_id)
+    if not order:
+        raise HTTPException(status_code=404, detail="Purchase order not found")
+    db.query(PurchaseOrderLine).filter(
+        PurchaseOrderLine.purchase_order_id == order.id
+    ).delete(synchronize_session=False)
+    db.delete(order)
+    db.commit()
+
+
+@app.get("/api/purchase-orders/{order_id}/export.xlsx")
+def export_purchase_order(
+    order_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist", "Accountant")),
+):
+    order = db.get(PurchaseOrder, order_id)
+    if not order:
+        raise HTTPException(status_code=404, detail="Purchase order not found")
+    lines = (
+        db.query(PurchaseOrderLine)
+        .filter(PurchaseOrderLine.purchase_order_id == order.id)
+        .order_by(PurchaseOrderLine.brand_name.asc())
+        .all()
+    )
+    rows = [
+        [
+            serial,
+            line.brand_name,
+            line.generic_name or "",
+            line.pack_size or "",
+            line.quantity_packs,
+        ]
+        for serial, line in enumerate(lines, start=1)
+    ]
+    total_packs = sum(line.quantity_packs for line in lines)
+    rows.append(["", "", "", "Total packs", total_packs])
+    workbook = _make_medicine_workbook(
+        "Purchase Order",
+        [
+            f"Purchase order number: {order.order_number}",
+            f"Generated: {datetime.now(BUSINESS_TIMEZONE).strftime('%Y-%m-%d %H:%M %Z')}",
+        ],
+        ["S/N", "Medicine name", "Generic name", "Pack size", "Number of packs"],
+        rows,
+    )
+    filename = f"purchase-order-{order.order_number}.xlsx"
+    return _workbook_response(workbook, filename)
 
 
 @app.post(

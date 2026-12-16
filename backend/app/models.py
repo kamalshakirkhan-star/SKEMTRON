@@ -1,7 +1,18 @@
 import uuid
 from datetime import date, datetime
 
-from sqlalchemy import Date, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import (
+    Date,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -109,6 +120,14 @@ class PurchaseInvoiceLine(Base):
 
 class SupplierPayment(Base, TimestampMixin):
     __tablename__ = "supplier_payments"
+    __table_args__ = (
+        Index(
+            "uq_supplier_payment_invoice_per_supplier",
+            "supplier_id",
+            text("lower(payment_invoice_number)"),
+            unique=True,
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(uuid_type(), primary_key=True, default=uuid.uuid4)
     supplier_id: Mapped[uuid.UUID] = mapped_column(uuid_type(), ForeignKey("suppliers.id"), nullable=False)
@@ -117,6 +136,44 @@ class SupplierPayment(Base, TimestampMixin):
     amount_paid_minor: Mapped[int] = mapped_column(Integer, nullable=False)
     outstanding_minor: Mapped[int] = mapped_column(Integer, nullable=False)
     payment_date: Mapped[date] = mapped_column(Date, nullable=False)
+
+
+class Medicine(Base, TimestampMixin):
+    __tablename__ = "medicines"
+
+    id: Mapped[uuid.UUID] = mapped_column(uuid_type(), primary_key=True, default=uuid.uuid4)
+    brand_name: Mapped[str] = mapped_column(String(250), nullable=False, index=True)
+    generic_name: Mapped[str | None] = mapped_column(String(250), index=True)
+    active_ingredient: Mapped[str | None] = mapped_column(String(250), index=True)
+    strength: Mapped[str | None] = mapped_column(String(100))
+    dosage_form: Mapped[str | None] = mapped_column(String(100))
+    pack_size: Mapped[str | None] = mapped_column(String(100))
+    manufacturer: Mapped[str | None] = mapped_column(String(200))
+    dedupe_key: Mapped[str] = mapped_column(String(900), unique=True, nullable=False)
+
+
+class PurchaseOrder(Base, TimestampMixin):
+    __tablename__ = "purchase_orders"
+
+    id: Mapped[uuid.UUID] = mapped_column(uuid_type(), primary_key=True, default=uuid.uuid4)
+    order_number: Mapped[str] = mapped_column(String(50), unique=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="draft", nullable=False)
+
+
+class PurchaseOrderLine(Base):
+    __tablename__ = "purchase_order_lines"
+
+    id: Mapped[uuid.UUID] = mapped_column(uuid_type(), primary_key=True, default=uuid.uuid4)
+    purchase_order_id: Mapped[uuid.UUID] = mapped_column(
+        uuid_type(), ForeignKey("purchase_orders.id", ondelete="CASCADE"), nullable=False
+    )
+    medicine_id: Mapped[uuid.UUID | None] = mapped_column(
+        uuid_type(), ForeignKey("medicines.id", ondelete="SET NULL")
+    )
+    brand_name: Mapped[str] = mapped_column(String(250), nullable=False)
+    generic_name: Mapped[str | None] = mapped_column(String(250))
+    pack_size: Mapped[str | None] = mapped_column(String(100))
+    quantity_packs: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
 class Sale(Base, TimestampMixin):

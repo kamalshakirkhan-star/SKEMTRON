@@ -1,4 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import MedicineCatalog from "./MedicineCatalog";
+import PurchaseOrders from "./PurchaseOrders";
 
 type Patient = {
   id: string;
@@ -111,6 +113,8 @@ type ModuleName =
   | "Dashboard"
   | "Patients"
   | "Suppliers"
+  | "Purchase Orders"
+  | "Medicines"
   | "Procurement"
   | "POS"
   | "Accounting"
@@ -154,7 +158,9 @@ export default function App() {
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [supplierSearch, setSupplierSearch] = useState("");
   const [supplierResults, setSupplierResults] = useState<Supplier[]>([]);
+  const [supplierSearchError, setSupplierSearchError] = useState("");
   const [selectedSupplierId, setSelectedSupplierId] = useState("");
+  const supplierSearchRequestId = useRef(0);
   const [showOutstandingOnly, setShowOutstandingOnly] = useState(false);
   const [supplierPayments, setSupplierPayments] = useState<SupplierPaymentRecord[]>([]);
   const [supplierPaymentForm, setSupplierPaymentForm] = useState({
@@ -275,6 +281,18 @@ export default function App() {
   const [syncEntityType, setSyncEntityType] = useState("sale");
   const [syncOperation, setSyncOperation] = useState("post");
 
+  const expireSession = () => {
+    localStorage.removeItem("skemtron_token");
+    setToken("");
+    setMessage("Your sign-in has expired. Sign in again to continue; your form entries are preserved.");
+  };
+
+  const handleUnauthorized = (response: Response) => {
+    if (response.status !== 401) return false;
+    expireSession();
+    return true;
+  };
+
   const postWorkflow = async (path: string, payload: unknown): Promise<boolean> => {
     setWorkflowMessage("");
     const response = await fetch(`${API}${path}`, {
@@ -283,12 +301,28 @@ export default function App() {
       body: JSON.stringify(payload),
     });
     const result = await response.json();
+    if (handleUnauthorized(response)) return false;
     setWorkflowMessage(response.ok ? "Transaction completed" : result.detail || "Transaction failed");
     return response.ok;
   };
 
   const authHeaders = (): HeadersInit =>
     token ? { Authorization: `Bearer ${token}`, "Content-Type": "application/json" } : {};
+
+  useEffect(() => {
+    if (!token) return;
+    let active = true;
+    fetch(`${API}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then((response) => {
+        if (active) handleUnauthorized(response);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [token]);
 
   const downloadBackup = async (filename: string) => {
     try {
@@ -356,16 +390,20 @@ export default function App() {
 
   const findSuppliers = async (search: string) => {
     setSupplierSearch(search);
+    const requestId = ++supplierSearchRequestId.current;
     if (!search.trim()) {
       setSupplierResults([]);
+      setSupplierSearchError("");
       setSelectedSupplierId("");
       setSupplierPaymentForm((current) => ({ ...current, supplier_id: "" }));
       return;
     }
+    setSupplierSearchError("");
     try {
       const response = await fetch(
         `${API}/api/suppliers?search=${encodeURIComponent(search.trim())}`,
       );
+      if (requestId !== supplierSearchRequestId.current) return;
       if (response.ok) {
         const results: Supplier[] = await response.json();
         setSupplierResults(results);
@@ -373,11 +411,14 @@ export default function App() {
         setSelectedSupplierId(supplierId);
         setSupplierPaymentForm((current) => ({ ...current, supplier_id: supplierId }));
       } else {
+        setSupplierSearchError("Unable to search suppliers. Please try again.");
         setSupplierResults([]);
         setSelectedSupplierId("");
         setSupplierPaymentForm((current) => ({ ...current, supplier_id: "" }));
       }
     } catch {
+      if (requestId !== supplierSearchRequestId.current) return;
+      setSupplierSearchError("Supplier search is unavailable. Check the system connection and retry.");
       setSupplierResults([]);
       setSelectedSupplierId("");
       setSupplierPaymentForm((current) => ({ ...current, supplier_id: "" }));
@@ -495,6 +536,7 @@ export default function App() {
     });
     if (!response.ok) {
       const error = await response.json().catch(() => null);
+      if (handleUnauthorized(response)) return;
       const detail = Array.isArray(error?.detail)
         ? error.detail.map((item: { msg?: string }) => item.msg).filter(Boolean).join(", ")
         : error?.detail;
@@ -518,6 +560,7 @@ export default function App() {
     });
     if (!response.ok) {
       const error = await response.json().catch(() => null);
+      if (handleUnauthorized(response)) return;
       const detail = Array.isArray(error?.detail)
         ? error.detail.map((item: { msg?: string }) => item.msg).filter(Boolean).join(", ")
         : error?.detail;
@@ -566,6 +609,7 @@ export default function App() {
         }),
       });
       const result = await response.json();
+      if (handleUnauthorized(response)) return;
       if (!response.ok) {
         setWorkflowMessage(result.detail || "Unable to record supplier payment");
         return;
@@ -668,7 +712,7 @@ export default function App() {
     );
   }
 
-  const modules: ModuleName[] = ["Dashboard", "Patients", "Suppliers", "Procurement", "POS", "Accounting", "Reconciliation", "Reports", "SMS", "Sync", "Backup", "OCR"];
+  const modules: ModuleName[] = ["Dashboard", "Patients", "Suppliers", "Purchase Orders", "Medicines", "Procurement", "POS", "Accounting", "Reconciliation", "Reports", "SMS", "Sync", "Backup", "OCR"];
   const outstandingSupplierPayments = supplierPayments.filter((payment) => payment.outstanding_minor > 0);
   const supplierPaymentRows = supplierPayments
     .filter((payment) => !selectedSupplierId || payment.supplier_id === selectedSupplierId)
@@ -708,6 +752,8 @@ export default function App() {
             Dashboard: "◆",
             Patients: "♙",
             Suppliers: "▦",
+            "Purchase Orders": "▤",
+            Medicines: "✚",
             Procurement: "▣",
             POS: "＋",
             Accounting: "Σ",
@@ -912,14 +958,24 @@ export default function App() {
               {supplierSearch && (
                 <div className="finder-results">
                   {supplierResults.map((supplier) => (
-                    <article key={supplier.id}>
+                    <button
+                      type="button"
+                      className={selectedSupplierId === supplier.id ? "supplier-search-result selected" : "supplier-search-result"}
+                      aria-pressed={selectedSupplierId === supplier.id}
+                      key={supplier.id}
+                      onClick={() => {
+                        setSelectedSupplierId(supplier.id);
+                        setSupplierPaymentForm((current) => ({ ...current, supplier_id: supplier.id }));
+                      }}
+                    >
                       <strong>{supplier.name}</strong>
                       <span>{supplier.code} | VAT: {supplier.vat_number || "Not provided"}</span>
                       <span>Phone: {supplier.phone || "-"} | {supplier.phone_secondary || "-"}</span>
                       <span>Representative: {supplier.representative_name || "-"} | {supplier.representative_phone || "-"}</span>
-                    </article>
+                    </button>
                   ))}
-                  {supplierResults.length === 0 && <p className="empty">No matching supplier</p>}
+                  {supplierSearchError && <p className="search-error">{supplierSearchError}</p>}
+                  {!supplierSearchError && supplierResults.length === 0 && <p className="empty">No matching supplier</p>}
                 </div>
               )}
               {selectedSupplier && (
@@ -934,7 +990,7 @@ export default function App() {
               )}
             </div>
             <div className="module-grid supplier-content">
-              <form className="card-form" onSubmit={registerSupplier}>
+              <form className="card-form supplier-register-form" onSubmit={registerSupplier}>
                 <h3>Register supplier</h3>
                 <label>Name<input required value={supplierForm.name} onChange={(e) => setSupplierForm({ ...supplierForm, name: e.target.value })} /></label>
                 <label>Phone 1<input required value={supplierForm.phone} onChange={(e) => setSupplierForm({ ...supplierForm, phone: e.target.value })} /></label>
@@ -956,7 +1012,7 @@ export default function App() {
                   </div>
                 ))}
               </div>
-              <form className="card-form" onSubmit={recordSupplierPayment}>
+              <form className="card-form supplier-payment-form" onSubmit={recordSupplierPayment}>
                 <h3>Record supplier payment</h3>
                 <label>
                   Supplier
@@ -1079,6 +1135,14 @@ export default function App() {
             </div>
             <div className="card-form"><h3>Barcode</h3><button type="button" onClick={scanBarcode}>Scan camera barcode</button><strong>{barcode}</strong></div>
           </div>
+        )}
+
+        {active === "Purchase Orders" && (
+          <PurchaseOrders token={token} onUnauthorized={() => expireSession()} />
+        )}
+
+        {active === "Medicines" && (
+          <MedicineCatalog token={token} onUnauthorized={() => expireSession()} />
         )}
 
         {active === "Procurement" && (
