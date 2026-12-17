@@ -1,8 +1,10 @@
 from pathlib import Path
 from datetime import date, datetime, time, timedelta, timezone
+from functools import lru_cache
 from io import BytesIO
 import hashlib
 import json
+import logging
 import jwt
 import os
 import shutil
@@ -34,13 +36,15 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
-from sqlalchemy import or_, func
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import or_, func, text
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from pydantic import ValidationError
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 
 from app.config import settings
-from app.database import Base, engine, get_db, SessionLocal
+from app.database import engine, get_backup_directories, get_backup_directory, get_db, SessionLocal
 from app.models import (
     Account,
     CardTransaction,
@@ -121,12 +125,11 @@ from app.clinical_reference_service import (
 
 BUSINESS_TIMEZONE = ZoneInfo("Asia/Riyadh")
 
+logger = logging.getLogger(__name__)
+
 if os.getenv("SKEMTRON_TESSERACT_CMD"):
     pytesseract.pytesseract.tesseract_cmd = os.environ["SKEMTRON_TESSERACT_CMD"]
 
-
-Path("data").mkdir(parents=True, exist_ok=True)
-Base.metadata.create_all(bind=engine)
 
 app = FastAPI(
     title=settings.app_name,
@@ -199,12 +202,37 @@ def require_roles(*required_roles: str):
 
 @app.get("/api/health", response_model=HealthResponse)
 def health(db: Session = Depends(get_db)):
-    db.execute(__import__("sqlalchemy").text("SELECT 1"))
+    try:
+        revision = db.execute(text("SELECT version_num FROM alembic_version")).scalar_one_or_none()
+        expected_revision = get_schema_head()
+    except SQLAlchemyError as exc:
+        logger.exception("Database health check failed")
+        raise HTTPException(
+            status_code=503,
+            detail="Database is unavailable or migrations have not been applied",
+        ) from exc
+    if revision != expected_revision:
+        logger.error("Database schema is not current")
+        raise HTTPException(
+            status_code=503,
+            detail="Database migrations are required before the application can start",
+        )
+    db.execute(text("SELECT 1"))
     return HealthResponse(
         status="ok",
         application=settings.app_name,
         environment=settings.environment,
     )
+
+
+@lru_cache(maxsize=1)
+def get_schema_head() -> str:
+    config_path = Path(__file__).resolve().parents[1] / "alembic.ini"
+    config = Config(str(config_path))
+    head = ScriptDirectory.from_config(config).get_current_head()
+    if not head:
+        raise RuntimeError("No current Alembic migration head is configured")
+    return head
 
 
 @app.post("/api/patients", response_model=PatientResponse, status_code=status.HTTP_201_CREATED)
@@ -2729,7 +2757,8 @@ def sync_status(db: Session = Depends(get_db)):
         if latest_at is None or operation.created_at > latest_at:
             latest_at = operation.created_at
     return {
-        "online": True,
+        "online": None,
+        "configured": bool(settings.cloud_sync_url),
         "total": len(operations),
         "counts": counts,
         "last_activity": latest_at.isoformat() if latest_at else None,
@@ -3046,8 +3075,7 @@ def create_encrypted_backup(
 ):
     if engine.url.get_backend_name() != "sqlite":
         raise HTTPException(status_code=501, detail="Encrypted file backups currently require SQLite")
-    backup_dir = Path("backups")
-    backup_dir.mkdir(parents=True, exist_ok=True)
+    backup_dir = get_backup_directory()
     now = datetime.now(timezone.utc)
     day = now.day
     if 10 <= day % 100 <= 20:
@@ -3115,8 +3143,11 @@ def create_encrypted_backup(
 
 @app.get("/api/backups")
 def list_encrypted_backups(user: User = Depends(get_current_user)):
-    backup_dir = Path("backups")
-    backup_dir.mkdir(parents=True, exist_ok=True)
+    backup_paths = {
+        path.resolve()
+        for directory in get_backup_directories()
+        for path in directory.glob("*.skemtron")
+    }
     return [
         {
             "filename": path.name,
@@ -3126,11 +3157,7 @@ def list_encrypted_backups(user: User = Depends(get_current_user)):
                 tz=timezone.utc,
             ).isoformat(),
         }
-        for path in sorted(
-            backup_dir.glob("*.skemtron"),
-            key=lambda item: item.stat().st_mtime,
-            reverse=True,
-        )
+        for path in sorted(backup_paths, key=lambda item: item.stat().st_mtime, reverse=True)
     ]
 
 
@@ -3141,8 +3168,11 @@ def download_encrypted_backup(
 ):
     if not filename.endswith(".skemtron") or "/" in filename or "\\" in filename:
         raise HTTPException(status_code=404, detail="Backup not found")
-    backup_path = Path("backups") / filename
-    if not backup_path.is_file():
+    backup_path = next(
+        (directory / filename for directory in get_backup_directories() if (directory / filename).is_file()),
+        None,
+    )
+    if not backup_path:
         raise HTTPException(status_code=404, detail="Backup not found")
     return FileResponse(
         backup_path,
@@ -3181,8 +3211,7 @@ async def restore_encrypted_backup(
     except Exception as exc:
         raise HTTPException(status_code=401, detail="Invalid passphrase or corrupted backup") from exc
 
-    backup_dir = Path("backups")
-    backup_dir.mkdir(parents=True, exist_ok=True)
+    backup_dir = get_backup_directory()
     with tempfile.TemporaryDirectory(prefix="skemtron-restore-", dir=backup_dir) as temporary_directory:
         staging = Path(temporary_directory)
         verification_path = staging / "restore-verification.db"

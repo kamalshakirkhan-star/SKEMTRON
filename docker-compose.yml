@@ -7,10 +7,14 @@ services:
       SKEMTRON_ENVIRONMENT: production
       SKEMTRON_AUTH_SECRET: ${SKEMTRON_AUTH_SECRET:?Set SKEMTRON_AUTH_SECRET}
       SKEMTRON_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?Set POSTGRES_USER}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:?Set POSTGRES_DB}
+      SKEMTRON_POSTGRES_BACKUP_CONFIRMED: ${SKEMTRON_POSTGRES_BACKUP_CONFIRMED:-false}
+      SKEMTRON_DATA_DIRECTORY: /app/data
       SKEMTRON_SMS_GATEWAY_URL: ${SKEMTRON_SMS_GATEWAY_URL:-}
       SKEMTRON_SMS_GATEWAY_API_KEY: ${SKEMTRON_SMS_GATEWAY_API_KEY:-}
       SKEMTRON_CLOUD_SYNC_URL: ${SKEMTRON_CLOUD_SYNC_URL:-}
       SKEMTRON_CLOUD_SYNC_API_KEY: ${SKEMTRON_CLOUD_SYNC_API_KEY:-}
+    volumes:
+      - skemtron-app-data:/app/data
     ports:
       - "8000:8000"
     healthcheck:
@@ -37,4 +41,5 @@ services:
       retries: 10
 
 volumes:
+  skemtron-app-data:
   skemtron-postgres:

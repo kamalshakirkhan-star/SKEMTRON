@@ -2,7 +2,7 @@ import uuid
 
 from fastapi.testclient import TestClient
 
-from app.database import SessionLocal
+from app.database import SessionLocal, engine
 from app.main import app
 from app.models import Patient
 
@@ -40,6 +40,7 @@ def test_patient_crud_and_search():
     assert updated.json()["full_name"] == "Ayesha Rahman"
     assert updated.json()["marketing_consent"] is False
 
+    engine.dispose()
     fetched = client.get(f"/api/patients/{patient['id']}")
     assert fetched.status_code == 200
     assert fetched.json()["code"].startswith("AK")

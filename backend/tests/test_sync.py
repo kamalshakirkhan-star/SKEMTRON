@@ -53,6 +53,8 @@ def test_sync_status_retry_and_conflict_actions():
     status = client.get("/api/sync/status")
     assert status.status_code == 200
     assert status.json()["health"] == "healthy"
+    assert status.json()["online"] is None
+    assert status.json()["configured"] is False
 
     conflict = client.post(
         f"/api/sync/operations/{operation_id}/conflict",

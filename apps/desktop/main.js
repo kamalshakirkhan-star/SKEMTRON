@@ -2,10 +2,15 @@ const { app, BrowserWindow, dialog } = require("electron");
 const path = require("path");
 const fs = require("fs");
 const http = require("http");
+const net = require("net");
 const { spawn, spawnSync } = require("child_process");
 
 let apiProcess = null;
 let apiLogStream = null;
+let apiBaseUrl = "http://127.0.0.1:8000";
+let apiPort = 8000;
+let webPort = 4174;
+let webServer = null;
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 
 if (!hasSingleInstanceLock) app.quit();
@@ -47,7 +52,26 @@ function logApiOutput(stream, data) {
   if (stream === "stderr") process.stderr.write(data);
 }
 
-function startLocalApi() {
+function findAvailablePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        server.close();
+        reject(new Error("Unable to allocate a local application port"));
+        return;
+      }
+      server.close((error) => {
+        if (error) reject(error);
+        else resolve(address.port);
+      });
+    });
+  });
+}
+
+async function startLocalApi() {
   const backendDirectory = getBackendDirectory();
   const packagedBackend = app.isPackaged
     ? path.join(backendDirectory, "SKEMTRONBackend.exe")
@@ -63,14 +87,17 @@ function startLocalApi() {
   const databasePath = path.join(dataDirectory, "skemtron.db").replace(/\\/g, "/");
   const currentDatabase = path.join(dataDirectory, "skemtron.db");
   const workspaceDatabase = path.resolve(__dirname, "../../data/skemtron.db");
-  if (!fs.existsSync(currentDatabase) && fs.existsSync(workspaceDatabase)) {
-    fs.copyFileSync(workspaceDatabase, currentDatabase);
-  }
   const environment = {
     ...process.env,
     PYTHONPATH: backendDirectory,
     SKEMTRON_DATABASE_URL: `sqlite:///${databasePath}`,
     SKEMTRON_ENVIRONMENT: "local",
+    SKEMTRON_API_PORT: String(apiPort),
+    SKEMTRON_CORS_ORIGINS: JSON.stringify([
+      "http://localhost:5173",
+      "http://127.0.0.1:5173",
+      `http://127.0.0.1:${webPort}`,
+    ]),
   };
   if (app.isPackaged) {
     const tesseractDirectory = path.join(process.resourcesPath, "tesseract-runtime");
@@ -88,20 +115,61 @@ function startLocalApi() {
   fs.mkdirSync(logsDirectory, { recursive: true });
   apiLogStream = fs.createWriteStream(path.join(logsDirectory, "backend.log"), { flags: "a" });
 
+  const pythonLaunchers = getPythonLaunchers();
+  if (
+    !app.isPackaged &&
+    !fs.existsSync(currentDatabase) &&
+    fs.existsSync(workspaceDatabase)
+  ) {
+    let copied = false;
+    const copyErrors = [];
+    for (const [python, prefixArgs] of pythonLaunchers) {
+      const copy = spawnSync(
+        python,
+        [
+          ...prefixArgs,
+          "-c",
+          "from app.database import copy_verified_database; import sys; copy_verified_database(sys.argv[1], sys.argv[2])",
+          workspaceDatabase,
+          currentDatabase,
+        ],
+        {
+          cwd: backendDirectory,
+          env: environment,
+          windowsHide: true,
+          timeout: 30000,
+          encoding: "utf8",
+        },
+      );
+      if (copy.status === 0) {
+        copied = true;
+        break;
+      }
+      copyErrors.push(copy.error?.message || copy.stderr || "Database copy failed without details");
+    }
+    if (!copied) {
+      throw new Error(`The existing workspace database could not be copied safely:\n${copyErrors.join("\n")}`);
+    }
+  }
+
   let command;
   let args;
   if (packagedBackend && fs.existsSync(packagedBackend)) {
     command = packagedBackend;
     args = [];
   } else {
-    const pythonLaunchers = getPythonLaunchers();
     const migrationErrors = [];
     let migrated = false;
     let migrationPython = null;
     for (const [python, prefixArgs] of pythonLaunchers) {
       const migration = spawnSync(
         python,
-        [...prefixArgs, "-m", "alembic", "-c", path.join(backendDirectory, "alembic.ini"), "upgrade", "head"],
+        [
+          ...prefixArgs,
+          "-c",
+          "from app.migration_runner import upgrade_database; import sys; upgrade_database(sys.argv[1])",
+          path.join(backendDirectory, "alembic.ini"),
+        ],
         {
           cwd: backendDirectory,
           env: environment,
@@ -129,7 +197,7 @@ function startLocalApi() {
       "-m", "uvicorn", "app.main:app",
       "--app-dir", backendDirectory,
       "--host", "127.0.0.1",
-      "--port", "8000",
+      "--port", String(apiPort),
     ];
   }
 
@@ -146,14 +214,14 @@ function startLocalApi() {
   apiProcess.on("exit", (code, signal) => {
     apiLogStream?.write(`\nAPI process exited with code ${code}, signal ${signal}\n`);
   });
-  return waitForApi();
+  return waitForApi(apiPort);
 }
 
-function waitForApi() {
+function waitForApi(port) {
   return new Promise((resolve, reject) => {
     let attempts = 0;
     const check = () => {
-      const request = http.get("http://127.0.0.1:8000/api/health", (response) => {
+      const request = http.get(`http://127.0.0.1:${port}/api/health`, (response) => {
         response.resume();
         if (response.statusCode === 200) resolve();
         else {
@@ -174,7 +242,7 @@ function waitForApi() {
   });
 }
 
-function serveWebDirectory(directory) {
+function serveWebDirectory(directory, port) {
   return new Promise((resolve, reject) => {
     const server = http.createServer((request, response) => {
       const requestPath = decodeURIComponent((request.url || "/").split("?")[0]);
@@ -202,12 +270,15 @@ function serveWebDirectory(directory) {
           response.end("Not found");
           return;
         }
-        response.writeHead(200, { "Content-Type": contentTypes[extension] || "application/octet-stream" });
+        response.writeHead(200, {
+          "Content-Type": contentTypes[extension] || "application/octet-stream",
+          "Cache-Control": "no-store",
+        });
         response.end(content);
       });
     });
     server.once("error", reject);
-    server.listen(4174, "127.0.0.1", () => resolve(server));
+    server.listen(port, "127.0.0.1", () => resolve(server));
   });
 }
 
@@ -230,20 +301,24 @@ async function createWindow() {
     : path.resolve(__dirname, "../web/dist/index.html");
   if (fs.existsSync(builtIndex)) {
     const webDirectory = path.dirname(builtIndex);
-    try {
-      await serveWebDirectory(webDirectory);
-      await window.loadURL("http://127.0.0.1:4174/");
-    } catch {
-      await window.loadFile(builtIndex);
-    }
+    webServer = await serveWebDirectory(webDirectory, webPort);
+    const query = new URLSearchParams({ api: apiBaseUrl });
+    await window.loadURL(`http://127.0.0.1:${webPort}/?${query}`);
   } else {
-    window.loadURL(process.env.SKEMTRON_WEB_URL || "http://127.0.0.1:5173");
+    const webUrl = new URL(process.env.SKEMTRON_WEB_URL || "http://127.0.0.1:5173");
+    webUrl.searchParams.set("api", apiBaseUrl);
+    await window.loadURL(webUrl.toString());
   }
 }
 
 app.whenReady().then(async () => {
   if (!hasSingleInstanceLock) return;
   try {
+    apiPort = await findAvailablePort();
+    do {
+      webPort = await findAvailablePort();
+    } while (webPort === apiPort);
+    apiBaseUrl = `http://127.0.0.1:${apiPort}`;
     await startLocalApi();
   } catch (error) {
     const logPath = path.join(app.getPath("userData"), "logs", "backend.log");
@@ -264,6 +339,7 @@ app.on("window-all-closed", () => {
   if (process.platform !== "darwin") {
     if (apiProcess && !apiProcess.killed) apiProcess.kill();
     if (apiLogStream) apiLogStream.end();
+    if (webServer) webServer.close();
     app.quit();
   }
 });

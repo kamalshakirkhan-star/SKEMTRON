@@ -1,4 +1,5 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
+import API from "./api";
 
 type Book = {
   id: string;
@@ -53,7 +54,6 @@ type TreatmentForm = Omit<
   | "synonyms"
 > & { synonyms: string };
 
-const API = "http://127.0.0.1:8000";
 const emptyForm = (): TreatmentForm => ({
   diagnosis: "",
   synonyms: "",

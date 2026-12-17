@@ -7,6 +7,11 @@ Commercial, offline-first pharmacy financial and management platform.
 The application includes a local API, SQLite database, Alembic migrations, and a
 responsive React interface. The Medicine Catalog and Purchase Order modules manage
 medicine reference data and saved order drafts; they do not post inventory movements.
+Local changes persist in the configured database. The Sync module currently
+provides a manual operation queue and scheduled delivery adapter; it does not
+automatically mirror regular record changes between devices. Accounts created in
+separate local databases are separate; shared sign-in requires deploying all
+devices against the same managed API and database.
 
 ## Requirements
 
@@ -66,12 +71,17 @@ database-only backups remain restorable.
 py -3.12 -m venv .venv
 .\\.venv\\Scripts\\python -m pip install --upgrade pip
 .\\.venv\\Scripts\\python -m pip install -r backend\requirements.txt
-.\\.venv\\Scripts\\python -m alembic -c backend\alembic.ini upgrade head
+.\\.venv\\Scripts\\python -c "import sys; sys.path.insert(0, 'backend'); from app.migration_runner import upgrade_database; upgrade_database('backend/alembic.ini')"
 .\\.venv\\Scripts\\python -m uvicorn app.main:app --app-dir backend --reload
 ```
 
 The API is available at `http://127.0.0.1:8000`, with documentation at
 `http://127.0.0.1:8000/docs`.
+The local SQLite database is anchored at the repository's `data\skemtron.db`
+regardless of the current working directory. Desktop installs store their
+database, backups, and reference files under the per-user application data
+directory, which persists across application updates. SQLite schema upgrades
+create and verify a recovery backup before changing an existing database.
 
 ## Verification
 
@@ -108,3 +118,9 @@ Copy `.env.example` to `.env`, set all required values, and start the service:
 ```powershell
 docker compose --env-file .env up --build
 ```
+
+Before upgrading an existing PostgreSQL database, take and verify an external
+database backup. Only then set `SKEMTRON_POSTGRES_BACKUP_CONFIRMED=true` for
+the migration run; production migrations stop by default until this is
+explicitly confirmed. SQLite migrations create and integrity-check a local
+pre-migration backup automatically.

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import MedicineCatalog from "./MedicineCatalog";
 import PurchaseOrders from "./PurchaseOrders";
 import ClinicalTreatmentReference from "./ClinicalTreatmentReference";
+import API from "./api";
 
 type Patient = {
   id: string;
@@ -103,7 +104,8 @@ type SyncOperation = {
 };
 
 type SyncStatus = {
-  online: boolean;
+  online: boolean | null;
+  configured: boolean;
   total: number;
   counts: Record<string, number>;
   last_activity: string | null;
@@ -127,7 +129,6 @@ type ModuleName =
   | "OCR"
   | "Clinical Treatment Reference";
 
-const API = "http://127.0.0.1:8000";
 const formatMinor = (amount: number) => (amount / 100).toFixed(2);
 const TOKEN_EXPIRY_KEY = "skemtron_token_expires_at";
 
@@ -144,7 +145,8 @@ const todayOrdinalLabel = () => {
 export default function App() {
   const [token, setToken] = useState(localStorage.getItem("skemtron_token") || "");
   const [active, setActive] = useState<ModuleName>("Dashboard");
-  const [health, setHealth] = useState(false);
+  const [health, setHealth] = useState<"checking" | "online" | "offline">("checking");
+  const wasOnline = useRef(false);
   const [login, setLogin] = useState({ username: "", password: "" });
   const [registerMode, setRegisterMode] = useState(false);
   const [registration, setRegistration] = useState({
@@ -364,8 +366,14 @@ export default function App() {
 
   const load = async () => {
     try {
-      const healthResponse = await fetch(`${API}/api/health`);
-      setHealth(healthResponse.ok);
+      const healthResponse = await fetch(`${API}/api/health`, { cache: "no-store" });
+      if (!healthResponse.ok) {
+        wasOnline.current = false;
+        setHealth("offline");
+        return;
+      }
+      wasOnline.current = true;
+      setHealth("online");
       const patientResponse = await fetch(`${API}/api/patients`);
       if (patientResponse.ok) setPatients(await patientResponse.json());
       const supplierResponse = await fetch(`${API}/api/suppliers`);
@@ -382,7 +390,22 @@ export default function App() {
       const analyticsResponse = await fetch(`${API}/api/analytics/dashboard`);
       if (analyticsResponse.ok) setDashboardAnalytics(await analyticsResponse.json());
     } catch {
-      setHealth(false);
+      wasOnline.current = false;
+      setHealth("offline");
+    }
+  };
+
+  const checkConnection = async () => {
+    try {
+      const response = await fetch(`${API}/api/health`, { cache: "no-store" });
+      const isOnline = response.ok;
+      const reconnected = isOnline && !wasOnline.current;
+      wasOnline.current = isOnline;
+      setHealth(isOnline ? "online" : "offline");
+      if (reconnected) await load();
+    } catch {
+      wasOnline.current = false;
+      setHealth("offline");
     }
   };
 
@@ -441,7 +464,13 @@ export default function App() {
   };
 
   useEffect(() => {
-    load();
+    void load();
+    const interval = window.setInterval(() => void checkConnection(), 15000);
+    window.addEventListener("online", checkConnection);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener("online", checkConnection);
+    };
   }, []);
 
   const loadSync = async () => {
@@ -510,45 +539,60 @@ export default function App() {
   const doLogin = async (event: React.FormEvent) => {
     event.preventDefault();
     setMessage("");
-    const response = await fetch(`${API}/api/auth/login`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(login),
-    });
-    if (!response.ok) {
-      setMessage("Invalid username or password");
-      return;
+    try {
+      const response = await fetch(`${API}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(login),
+      });
+      if (!response.ok) {
+        setMessage(
+          response.status === 401
+            ? "Invalid username or password"
+            : `Sign-in failed (HTTP ${response.status}). Please try again.`,
+        );
+        return;
+      }
+      const result = await response.json();
+      localStorage.setItem("skemtron_token", result.access_token);
+      const expiresInMinutes = Number(result.expires_in_minutes);
+      if (Number.isFinite(expiresInMinutes) && expiresInMinutes > 0) {
+        localStorage.setItem(
+          TOKEN_EXPIRY_KEY,
+          String(Date.now() + expiresInMinutes * 60 * 1000),
+        );
+      } else {
+        localStorage.removeItem(TOKEN_EXPIRY_KEY);
+      }
+      setToken(result.access_token);
+    } catch {
+      setMessage("Sign-in service is unavailable. Check your connection and try again.");
     }
-    const result = await response.json();
-    localStorage.setItem("skemtron_token", result.access_token);
-    const expiresInMinutes = Number(result.expires_in_minutes);
-    if (Number.isFinite(expiresInMinutes) && expiresInMinutes > 0) {
-      localStorage.setItem(
-        TOKEN_EXPIRY_KEY,
-        String(Date.now() + expiresInMinutes * 60 * 1000),
-      );
-    } else {
-      localStorage.removeItem(TOKEN_EXPIRY_KEY);
-    }
-    setToken(result.access_token);
   };
 
   const doRegister = async (event: React.FormEvent) => {
     event.preventDefault();
     setMessage("");
-    const response = await fetch(`${API}/api/auth/register`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(registration),
-    });
-    const result = await response.json();
-    if (!response.ok) {
-      setMessage(result.detail || "Unable to create account");
-      return;
+    try {
+      const response = await fetch(`${API}/api/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(registration),
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok) {
+        setMessage(
+          result?.detail ||
+            `Account registration failed (HTTP ${response.status}). Please try again.`,
+        );
+        return;
+      }
+      setRegisterMode(false);
+      setLogin({ username: registration.username, password: registration.password });
+      setMessage("Account created. Sign in to continue.");
+    } catch {
+      setMessage("Registration service is unavailable. Check your connection and try again.");
     }
-    setRegisterMode(false);
-    setLogin({ username: registration.username, password: registration.password });
-    setMessage("Account created. Sign in to continue.");
   };
 
   const registerPatient = async (event: React.FormEvent) => {
@@ -797,7 +841,7 @@ export default function App() {
       <section className="content">
         <header className="topbar">
           <div><p className="eyebrow dark">{active}</p><h2>{active === "Dashboard" ? "Management overview" : active}</h2></div>
-          <div className="status-row"><span className={health ? "status-dot online" : "status-dot"} />{health ? "System online" : "Offline mode"}</div>
+          <div className="status-row"><span className={health === "online" ? "status-dot online" : "status-dot"} />{health === "online" ? "Local online" : health === "checking" ? "Connecting…" : "Local offline"}</div>
         </header>
 
         {active === "Dashboard" && (
@@ -1792,7 +1836,15 @@ export default function App() {
             <div className="sync-status-grid">
               <article>
                 <span>Connection</span>
-                <strong>{syncStatus?.online ? "Cloud reachable" : "Checking"}</strong>
+                <strong>
+                  {!syncStatus
+                    ? "Checking"
+                    : !syncStatus.configured
+                      ? "Not configured"
+                      : syncStatus.online
+                        ? "Cloud reachable"
+                        : "Not verified"}
+                </strong>
               </article>
               <article>
                 <span>Queue</span>

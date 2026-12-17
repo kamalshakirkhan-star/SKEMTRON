@@ -1,13 +1,12 @@
 from io import BytesIO
 import hashlib
 import uuid
-from pathlib import Path
 import zipfile
 
 from fastapi.testclient import TestClient
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from app.database import SessionLocal
+from app.database import SessionLocal, get_backup_directory
 from app.main import app, derive_backup_key
 from app.models import ClinicalReferenceBook, User
 
@@ -64,7 +63,7 @@ def test_encrypted_backup_creates_downloadable_package(tmp_path):
         headers={"Authorization": f"Bearer {token}"},
     )
     assert response.status_code == 200
-    backup_path = Path("backups") / response.json()["filename"]
+    backup_path = get_backup_directory() / response.json()["filename"]
     assert backup_path.exists()
     package = backup_path.read_bytes()
     assert package.startswith(b"SKEMTRON2")
@@ -121,7 +120,7 @@ def test_encrypted_backup_list_and_download():
     downloaded = client.get(f"/api/backups/{filename}", headers=headers)
     assert downloaded.status_code == 200
     assert downloaded.content.startswith(b"SKEMTRON2")
-    (Path("backups") / filename).unlink()
+    (get_backup_directory() / filename).unlink()
 
     with SessionLocal() as db:
         db.query(User).filter(User.username == username).delete()
@@ -159,7 +158,7 @@ def test_backup_name_starts_with_date_and_optional_suffix():
     assert filename.endswith("Morning-Copy.skemtron")
     assert "," in filename
 
-    (Path("backups") / filename).unlink()
+    (get_backup_directory() / filename).unlink()
     with SessionLocal() as db:
         db.query(User).filter(User.username == username).delete()
         db.commit()

@@ -2,7 +2,7 @@ import uuid
 
 from fastapi.testclient import TestClient
 
-from app.database import SessionLocal
+from app.database import SessionLocal, engine
 from app.main import app
 from app.models import User
 
@@ -26,6 +26,13 @@ def test_register_and_login():
     )
     assert login.status_code == 200
     assert login.json()["access_token"]
+
+    engine.dispose()
+    restarted_login = client.post(
+        "/api/auth/login",
+        json={"username": username, "password": "A-secure-test-password"},
+    )
+    assert restarted_login.status_code == 200
 
     rejected = client.post(
         "/api/auth/login",

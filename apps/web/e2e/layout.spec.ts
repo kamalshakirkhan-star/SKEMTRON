@@ -143,6 +143,130 @@ test("expired saved token returns the user to sign in", async ({ page }) => {
     .toBeNull();
 });
 
+test("the desktop shell can select its own local API port", async ({ page }) => {
+  const apiOrigin = "http://127.0.0.1:8123";
+  let healthRequestSeen = false;
+  await page.addInitScript(() => localStorage.setItem("skemtron_token", "layout-test-token"));
+  await page.route("**/api/**", async (route) => {
+    const url = new URL(route.request().url());
+    expect(url.origin).toBe(apiOrigin);
+    if (url.pathname === "/api/health") healthRequestSeen = true;
+    const payload = url.pathname.endsWith("/supplier-payments")
+      ? { totals: { paid_minor: 0, outstanding_minor: 0 }, suppliers: [] }
+      : url.pathname.endsWith("/analytics/dashboard")
+        ? {
+            patient_language_counts: {},
+            monthly_sales: [],
+            totals_by_method: {
+              cash_minor: 0,
+              atm_minor: 0,
+              credit_minor: 0,
+              total_minor: 0,
+            },
+            average_monthly_minor: 0,
+            projections: {
+              basis_months: 3,
+              conservative_minor: 0,
+              expected_minor: 0,
+              optimistic_minor: 0,
+            },
+          }
+        : url.pathname === "/api/health"
+          ? { status: "ok" }
+          : [];
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(payload),
+    });
+  });
+
+  await page.goto(`/?api=${encodeURIComponent(apiOrigin)}`);
+  await expect(page.getByRole("heading", { name: "Management overview" })).toBeVisible();
+  expect(healthRequestSeen).toBe(true);
+});
+
+test("login distinguishes service errors from invalid credentials", async ({ page }) => {
+  await page.route("**/api/**", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/api/auth/login") {
+      return route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ detail: "Database unavailable" }),
+      });
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(url.pathname.endsWith("/health") ? { status: "ok" } : []),
+    });
+  });
+
+  await page.goto("/");
+  await page.getByLabel("Username").fill("test-user");
+  await page.getByLabel("Password").fill("test-password");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+
+  await expect(page.getByText("Sign-in failed (HTTP 503). Please try again.")).toBeVisible();
+  await expect(page.getByText("Invalid username or password")).toHaveCount(0);
+});
+
+test("local service status recovers and reloads after reconnection", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("skemtron_token", "layout-test-token"));
+  let healthRequests = 0;
+  await page.route("**/api/**", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/api/health") {
+      healthRequests += 1;
+      return route.fulfill({
+        status: healthRequests <= 2 ? 503 : 200,
+        contentType: "application/json",
+        body: JSON.stringify({ status: healthRequests <= 2 ? "unavailable" : "ok" }),
+      });
+    }
+    if (url.pathname === "/api/auth/me") {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ username: "test-user" }),
+      });
+    }
+    const payload = url.pathname.endsWith("/supplier-payments")
+      ? { totals: { paid_minor: 0, outstanding_minor: 0 }, suppliers: [] }
+      : url.pathname.endsWith("/analytics/dashboard")
+        ? {
+            patient_language_counts: {},
+            monthly_sales: [],
+            totals_by_method: {
+              cash_minor: 0,
+              atm_minor: 0,
+              credit_minor: 0,
+              total_minor: 0,
+            },
+            average_monthly_minor: 0,
+            projections: {
+              basis_months: 3,
+              conservative_minor: 0,
+              expected_minor: 0,
+              optimistic_minor: 0,
+            },
+          }
+        : [];
+    return route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(payload),
+    });
+  });
+
+  await page.goto("/");
+  await expect(page.locator(".status-row")).toHaveText("Local offline");
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect(page.locator(".status-row")).toHaveText("Local online");
+  expect(healthRequests).toBeGreaterThan(1);
+});
+
 test("supplier registration recovers from an expired token without losing form entries", async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem("skemtron_token", "expired-token"));
   await page.route("**/api/**", async (route) => {

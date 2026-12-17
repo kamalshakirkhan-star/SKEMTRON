@@ -18,4 +18,4 @@ COPY backend /app/backend
 
 EXPOSE 8000
 
-CMD ["sh", "-c", "alembic -c /app/backend/alembic.ini upgrade head && uvicorn app.main:app --app-dir /app/backend --host 0.0.0.0 --port 8000"]
+CMD ["sh", "-c", "python -c \"from app.migration_runner import upgrade_database; upgrade_database('/app/backend/alembic.ini')\" && uvicorn app.main:app --app-dir /app/backend --host 0.0.0.0 --port 8000"]

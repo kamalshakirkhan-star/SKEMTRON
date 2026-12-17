@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { saveWorkbook } from "./saveWorkbook";
+import API from "./api";
 
 type Medicine = {
   id: string;
@@ -34,7 +35,6 @@ type Props = {
   onUnauthorized: () => void;
 };
 
-const API = "http://127.0.0.1:8000";
 async function errorMessage(response: Response) {
   const body = await response.json().catch(() => null);
   return typeof body?.detail === "string" ? body.detail : `Request failed (${response.status})`;

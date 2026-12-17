@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "rea
 import { createExtractorFromData } from "node-unrar-js/esm/index.esm.js";
 import rarWasmUrl from "node-unrar-js/esm/js/unrar.wasm?url";
 import { saveWorkbook } from "./saveWorkbook";
+import API from "./api";
 
 type Medicine = {
   id: string;
@@ -36,7 +37,6 @@ type Props = {
   onUnauthorized: () => void;
 };
 
-const API = "http://127.0.0.1:8000";
 const supportedDocuments = new Set([".xlsx", ".xls", ".docx", ".doc", ".zip"]);
 const maxRarOutputBytes = 25 * 1024 * 1024;
 const maxRarFiles = 100;

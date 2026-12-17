@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pypdfium2 as pdfium
 import pytesseract
-from app.database import SessionLocal, engine
+from app.database import SessionLocal, engine, get_storage_directory
 from app.models import (
     ClinicalDiagnosisAlias,
     ClinicalReferenceBook,
@@ -516,7 +516,7 @@ def reference_storage_directory() -> Path:
     if engine.url.get_backend_name() == "sqlite" and database_name not in (None, "", ":memory:"):
         root = Path(database_name).resolve().parent / "clinical-references"
     else:
-        root = Path("data").resolve() / "clinical-references"
+        root = get_storage_directory() / "clinical-references"
     root.mkdir(parents=True, exist_ok=True)
     return root
 
