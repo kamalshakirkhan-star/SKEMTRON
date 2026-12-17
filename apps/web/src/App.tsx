@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import MedicineCatalog from "./MedicineCatalog";
 import PurchaseOrders from "./PurchaseOrders";
+import ClinicalTreatmentReference from "./ClinicalTreatmentReference";
 
 type Patient = {
   id: string;
@@ -123,7 +124,8 @@ type ModuleName =
   | "SMS"
   | "Sync"
   | "Backup"
-  | "OCR";
+  | "OCR"
+  | "Clinical Treatment Reference";
 
 const API = "http://127.0.0.1:8000";
 const formatMinor = (amount: number) => (amount / 100).toFixed(2);
@@ -712,7 +714,7 @@ export default function App() {
     );
   }
 
-  const modules: ModuleName[] = ["Dashboard", "Patients", "Suppliers", "Purchase Orders", "Medicines", "Procurement", "POS", "Accounting", "Reconciliation", "Reports", "SMS", "Sync", "Backup", "OCR"];
+  const modules: ModuleName[] = ["Dashboard", "Patients", "Suppliers", "Purchase Orders", "Medicines", "Clinical Treatment Reference", "Procurement", "POS", "Accounting", "Reconciliation", "Reports", "SMS", "Sync", "Backup", "OCR"];
   const outstandingSupplierPayments = supplierPayments.filter((payment) => payment.outstanding_minor > 0);
   const supplierPaymentRows = supplierPayments
     .filter((payment) => !selectedSupplierId || payment.supplier_id === selectedSupplierId)
@@ -763,6 +765,7 @@ export default function App() {
             Sync: "↻",
             Backup: "⬇",
             OCR: "◉",
+            "Clinical Treatment Reference": "Rx",
           };
           return <button key={item} className={active === item ? "active" : ""} onClick={() => setActive(item)}><span className="nav-icon" aria-hidden="true">{icons[item]}</span>{item}</button>;
         })}</nav>
@@ -1139,6 +1142,10 @@ export default function App() {
 
         {active === "Purchase Orders" && (
           <PurchaseOrders token={token} onUnauthorized={() => expireSession()} />
+        )}
+
+        {active === "Clinical Treatment Reference" && (
+          <ClinicalTreatmentReference token={token} onUnauthorized={() => expireSession()} />
         )}
 
         {active === "Medicines" && (

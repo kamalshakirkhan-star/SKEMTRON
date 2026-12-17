@@ -1,11 +1,15 @@
+from io import BytesIO
+import hashlib
 import uuid
 from pathlib import Path
+import zipfile
 
 from fastapi.testclient import TestClient
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from app.database import SessionLocal
-from app.main import app
-from app.models import User
+from app.main import app, derive_backup_key
+from app.models import ClinicalReferenceBook, User
 
 
 def test_encrypted_backup_requires_authentication():
@@ -16,8 +20,28 @@ def test_encrypted_backup_requires_authentication():
     assert response.status_code == 401
 
 
-def test_encrypted_backup_creates_downloadable_package():
+def test_encrypted_backup_creates_downloadable_package(tmp_path):
     client = TestClient(app)
+    book_id = uuid.uuid4()
+    pdf_path = tmp_path / f"{book_id}.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4 clinical source fixture")
+    with SessionLocal() as db:
+        db.add(
+            ClinicalReferenceBook(
+                id=book_id,
+                title="Backup fixture reference",
+                edition="Fixture edition",
+                publication_year=2025,
+                original_filename="fixture.pdf",
+                stored_path=str(pdf_path),
+                content_sha256=hashlib.sha256(str(book_id).encode()).hexdigest(),
+                status="needs_review",
+                page_count=1,
+                processed_pages=1,
+                potentially_outdated=False,
+            )
+        )
+        db.commit()
     username = f"backup-{uuid.uuid4().hex[:8]}"
     registered = client.post(
         "/api/auth/register",
@@ -42,11 +66,24 @@ def test_encrypted_backup_creates_downloadable_package():
     assert response.status_code == 200
     backup_path = Path("backups") / response.json()["filename"]
     assert backup_path.exists()
-    assert backup_path.read_bytes().startswith(b"SKEMTRON1")
+    package = backup_path.read_bytes()
+    assert package.startswith(b"SKEMTRON2")
+    salt, nonce, encrypted = package[9:25], package[25:37], package[37:]
+    archive_bytes = AESGCM(derive_backup_key("A-valid-test-passphrase", salt)).decrypt(
+        nonce,
+        encrypted,
+        None,
+    )
+    with zipfile.ZipFile(BytesIO(archive_bytes)) as archive:
+        assert "database.sqlite" in archive.namelist()
+        assert f"clinical-references/{pdf_path.name}" in archive.namelist()
+        assert archive.read(f"clinical-references/{pdf_path.name}") == pdf_path.read_bytes()
     backup_path.unlink()
+    pdf_path.unlink()
 
     with SessionLocal() as db:
         db.query(User).filter(User.username == username).delete()
+        db.query(ClinicalReferenceBook).filter(ClinicalReferenceBook.id == book_id).delete()
         db.commit()
 
 
@@ -83,7 +120,7 @@ def test_encrypted_backup_list_and_download():
 
     downloaded = client.get(f"/api/backups/{filename}", headers=headers)
     assert downloaded.status_code == 200
-    assert downloaded.content.startswith(b"SKEMTRON1")
+    assert downloaded.content.startswith(b"SKEMTRON2")
     (Path("backups") / filename).unlink()
 
     with SessionLocal() as db:

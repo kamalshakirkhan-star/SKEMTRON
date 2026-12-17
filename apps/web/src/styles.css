@@ -1437,6 +1437,324 @@ input, select, button {
   background: #1d5a43;
 }
 
+.clinical-reference {
+  display: grid;
+  gap: 18px;
+  min-width: 0;
+}
+
+.clinical-reference .card-form {
+  min-width: 0;
+  padding: 20px;
+}
+
+.clinical-reference h3,
+.clinical-reference h4 {
+  margin: 0;
+}
+
+.clinical-reference-search form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 220px auto;
+  align-items: end;
+  gap: 12px;
+}
+
+.clinical-diagnosis-field {
+  position: relative;
+}
+
+.clinical-suggestions {
+  position: absolute;
+  z-index: 5;
+  top: calc(100% + 4px);
+  right: 0;
+  left: 0;
+  display: grid;
+  max-height: 260px;
+  overflow: auto;
+  padding: 5px;
+  border: 1px solid #cadad2;
+  border-radius: 10px;
+  background: white;
+  box-shadow: 0 12px 30px rgba(18, 55, 42, .16);
+}
+
+.clinical-reference .clinical-suggestions button {
+  min-height: 38px;
+  padding: 8px 10px;
+  color: #153c3a;
+  background: white;
+  text-align: left;
+}
+
+.clinical-reference .clinical-suggestions button:hover {
+  background: #edf7f5;
+}
+
+.clinical-alert {
+  margin: 0;
+  color: #1d5a43;
+  font-weight: 700;
+}
+
+.clinical-alert.error {
+  color: #a22e2e;
+}
+
+.clinical-results {
+  display: grid;
+  gap: 12px;
+}
+
+.clinical-results-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px 20px;
+  border-radius: 14px;
+  color: #fff;
+  background: #1d5a43;
+}
+
+.clinical-results-heading span {
+  font-family: "Times New Roman", serif;
+  font-size: 24px;
+  font-weight: 700;
+}
+
+.clinical-rx-list,
+.clinical-book-list,
+.clinical-candidate-list {
+  display: grid;
+  gap: 10px;
+}
+
+.clinical-rx-card,
+.clinical-book-row,
+.clinical-candidate {
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid #d6e3dc;
+  border-radius: 12px;
+  background: #fff;
+}
+
+.clinical-rx-card p {
+  margin: 6px 0;
+  font-family: "Times New Roman", serif;
+  font-size: 16px;
+}
+
+.clinical-rx-title,
+.clinical-rx-card footer,
+.clinical-book-row,
+.clinical-candidate {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.clinical-rx-title {
+  margin-bottom: 10px;
+  font-family: "Times New Roman", serif;
+  font-size: 18px;
+}
+
+.clinical-rx-title span,
+.clinical-outdated {
+  color: #9a5a00;
+  font-weight: 700;
+}
+
+.clinical-rx-card footer {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid #e3ebe6;
+  font-size: 13px;
+}
+
+.clinical-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.clinical-reference .clinical-actions button {
+  min-height: 36px;
+  padding: 7px 10px;
+  border: 1px solid #cadad2;
+  color: #1d5a43;
+  background: white;
+}
+
+.clinical-disclaimer,
+.clinical-help {
+  margin: 0;
+  color: #557168;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.clinical-upload {
+  display: grid;
+  grid-template-columns: minmax(180px, 1.5fr) minmax(120px, 1fr) 150px minmax(200px, 1.5fr) auto;
+  align-items: end;
+  gap: 12px;
+}
+
+.clinical-file-drop {
+  min-height: 76px;
+  padding: 10px;
+  border: 1px dashed #7ba491;
+  border-radius: 10px;
+  background: #f5fbf8;
+}
+
+.clinical-file-drop input {
+  min-height: 36px;
+  padding: 5px;
+}
+
+.clinical-file-drop small {
+  overflow: hidden;
+  color: #557168;
+  font-weight: 500;
+  text-overflow: ellipsis;
+}
+
+.clinical-book-row {
+  align-items: center;
+}
+
+.clinical-book-row.selected {
+  border-color: #2d805e;
+  box-shadow: inset 3px 0 #2d805e;
+}
+
+.clinical-reference .clinical-book-select {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+  min-height: 0;
+  padding: 0;
+  color: #153c3a;
+  background: transparent;
+  text-align: left;
+}
+
+.clinical-book-select span,
+.clinical-book-select small,
+.clinical-candidate span,
+.clinical-candidate small {
+  color: #557168;
+  font-weight: 500;
+}
+
+.clinical-outdated-toggle {
+  display: flex !important;
+  align-items: center;
+  gap: 6px !important;
+  white-space: nowrap;
+}
+
+.clinical-outdated-toggle input {
+  width: 18px !important;
+  min-height: 18px !important;
+}
+
+.clinical-review-heading,
+.clinical-review-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.clinical-review-controls {
+  align-items: end;
+}
+
+.clinical-editor {
+  display: grid;
+  gap: 14px;
+  padding: 16px;
+  border: 1px solid #b9d1c3;
+  border-radius: 12px;
+  background: #f5fbf8;
+}
+
+.clinical-editor-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(160px, 1fr));
+  gap: 10px;
+}
+
+.clinical-verified-label {
+  color: #1d5a43;
+  font-weight: 750;
+}
+
+@media (max-width: 1050px) {
+  .clinical-upload {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 760px) {
+  .clinical-reference-search form,
+  .clinical-upload,
+  .clinical-editor-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .clinical-rx-card footer,
+  .clinical-book-row,
+  .clinical-candidate,
+  .clinical-review-heading {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .clinical-review-controls {
+    align-items: stretch;
+    flex-direction: column;
+  }
+}
+
+@media print {
+  body * {
+    visibility: hidden !important;
+  }
+
+  .clinical-results,
+  .clinical-results * {
+    visibility: visible !important;
+  }
+
+  .clinical-results {
+    position: absolute;
+    inset: 0;
+    padding: 20px;
+    color: #000;
+    font-family: "Times New Roman", serif;
+  }
+
+  .clinical-results-heading,
+  .clinical-rx-card {
+    color: #000;
+    border: 1px solid #777;
+    background: #fff;
+  }
+
+  .clinical-actions {
+    display: none;
+  }
+}
+
 .purchase-order-module .secondary-button {
   color: #1d5a43;
   background: #fff;

@@ -39,6 +39,25 @@ Uploads are parsed in memory with per-file and expanded-archive size limits.
 Encrypted and multi-volume RAR archives are not supported. Import previews
 identify duplicate catalog records before confirmation.
 
+## Clinical Treatment Reference
+
+The **Clinical Treatment Reference** section stores uploaded PDF books locally,
+extracts searchable PDF text, and uses the bundled OCR engine for scanned pages.
+It scans every page (maximum 2,000 pages per file, 150 MB per file) and saves
+only explicitly labelled treatment fields as unpublished review drafts. Because
+clinical prose and tables are not reliably interpreted without making unsafe
+assumptions, unlabelled text is not converted into a regimen; pharmacists can
+enter or correct a treatment from its cited page and must verify it before it
+appears in diagnosis search. Search is local, indexed, and does not call an AI
+or internet service. Missing details are shown as “Not specified in reference”.
+
+Each treatment remains linked to its reference title, edition, publication
+year, and page. Adult, pediatric, and pregnancy records remain separate;
+different books are never silently merged. Pharmacists can flag potentially
+outdated books without applying an arbitrary age cutoff. Encrypted backups
+include the uploaded reference PDFs as well as the database, and older
+database-only backups remain restorable.
+
 ## Backend
 
 ```powershell

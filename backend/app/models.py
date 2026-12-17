@@ -176,6 +176,69 @@ class PurchaseOrderLine(Base):
     quantity_packs: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
+class ClinicalReferenceBook(Base, TimestampMixin):
+    __tablename__ = "clinical_reference_books"
+
+    id: Mapped[uuid.UUID] = mapped_column(uuid_type(), primary_key=True, default=uuid.uuid4)
+    title: Mapped[str] = mapped_column(String(250), nullable=False)
+    edition: Mapped[str | None] = mapped_column(String(100))
+    publication_year: Mapped[int | None] = mapped_column(Integer)
+    original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    stored_path: Mapped[str] = mapped_column(Text, nullable=False)
+    content_sha256: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="queued", nullable=False)
+    page_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    processed_pages: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    processing_error: Mapped[str | None] = mapped_column(Text)
+    potentially_outdated: Mapped[bool] = mapped_column(default=False, nullable=False)
+
+
+class ClinicalTreatment(Base, TimestampMixin):
+    __tablename__ = "clinical_treatments"
+    __table_args__ = (
+        UniqueConstraint("reference_book_id", "dedupe_key"),
+        Index("ix_clinical_treatments_diagnosis", "normalized_diagnosis"),
+        Index("ix_clinical_treatments_verified_category", "verified", "patient_category"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(uuid_type(), primary_key=True, default=uuid.uuid4)
+    reference_book_id: Mapped[uuid.UUID] = mapped_column(
+        uuid_type(), ForeignKey("clinical_reference_books.id", ondelete="RESTRICT"), nullable=False
+    )
+    diagnosis: Mapped[str] = mapped_column(String(250), nullable=False)
+    normalized_diagnosis: Mapped[str] = mapped_column(String(250), nullable=False)
+    generic_name: Mapped[str] = mapped_column(String(250), nullable=False)
+    brand_name: Mapped[str | None] = mapped_column(String(250))
+    strength: Mapped[str | None] = mapped_column(String(150))
+    dose: Mapped[str | None] = mapped_column(String(250))
+    route: Mapped[str | None] = mapped_column(String(100))
+    frequency: Mapped[str | None] = mapped_column(String(250))
+    duration: Mapped[str | None] = mapped_column(String(250))
+    patient_category: Mapped[str] = mapped_column(String(20), nullable=False)
+    weight_based_dose: Mapped[str | None] = mapped_column(String(250))
+    treatment_option: Mapped[str | None] = mapped_column(String(150))
+    maximum_dose: Mapped[str | None] = mapped_column(String(250))
+    safety_notes: Mapped[str | None] = mapped_column(Text)
+    source_page: Mapped[int] = mapped_column(Integer, nullable=False)
+    verified: Mapped[bool] = mapped_column(default=False, nullable=False)
+    dedupe_key: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
+class ClinicalDiagnosisAlias(Base):
+    __tablename__ = "clinical_diagnosis_aliases"
+    __table_args__ = (
+        UniqueConstraint("treatment_id", "normalized_name"),
+        Index("ix_clinical_diagnosis_aliases_name", "normalized_name"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(uuid_type(), primary_key=True, default=uuid.uuid4)
+    treatment_id: Mapped[uuid.UUID] = mapped_column(
+        uuid_type(), ForeignKey("clinical_treatments.id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(250), nullable=False)
+    normalized_name: Mapped[str] = mapped_column(String(250), nullable=False)
+
+
 class Sale(Base, TimestampMixin):
     __tablename__ = "sales"
 

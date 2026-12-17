@@ -176,6 +176,82 @@ class PurchaseOrderResponse(BaseModel):
     lines: list[PurchaseOrderLineResponse]
 
 
+class ClinicalTreatmentFields(BaseModel):
+    diagnosis: str = Field(min_length=1, max_length=250)
+    synonyms: list[str] = Field(default_factory=list, max_length=30)
+    generic_name: str = Field(min_length=1, max_length=250)
+    brand_name: str | None = Field(default=None, max_length=250)
+    strength: str | None = Field(default=None, max_length=150)
+    dose: str | None = Field(default=None, max_length=250)
+    route: str | None = Field(default=None, max_length=100)
+    frequency: str | None = Field(default=None, max_length=250)
+    duration: str | None = Field(default=None, max_length=250)
+    patient_category: str = Field(pattern="^(adult|pediatric|pregnancy|unspecified)$")
+    weight_based_dose: str | None = Field(default=None, max_length=250)
+    treatment_option: str | None = Field(default=None, max_length=150)
+    maximum_dose: str | None = Field(default=None, max_length=250)
+    safety_notes: str | None = Field(default=None, max_length=2000)
+    source_page: int = Field(ge=1)
+
+
+class ClinicalTreatmentCreate(ClinicalTreatmentFields):
+    reference_book_id: uuid.UUID
+    verified: bool = False
+
+
+class ClinicalTreatmentUpdate(BaseModel):
+    diagnosis: str | None = Field(default=None, min_length=1, max_length=250)
+    synonyms: list[str] | None = Field(default=None, max_length=30)
+    generic_name: str | None = Field(default=None, min_length=1, max_length=250)
+    brand_name: str | None = Field(default=None, max_length=250)
+    strength: str | None = Field(default=None, max_length=150)
+    dose: str | None = Field(default=None, max_length=250)
+    route: str | None = Field(default=None, max_length=100)
+    frequency: str | None = Field(default=None, max_length=250)
+    duration: str | None = Field(default=None, max_length=250)
+    patient_category: str | None = Field(default=None, pattern="^(adult|pediatric|pregnancy|unspecified)$")
+    weight_based_dose: str | None = Field(default=None, max_length=250)
+    treatment_option: str | None = Field(default=None, max_length=150)
+    maximum_dose: str | None = Field(default=None, max_length=250)
+    safety_notes: str | None = Field(default=None, max_length=2000)
+    source_page: int | None = Field(default=None, ge=1)
+    verified: bool | None = None
+
+
+class ClinicalTreatmentResponse(ClinicalTreatmentFields):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    reference_book_id: uuid.UUID
+    reference_title: str
+    reference_edition: str | None
+    reference_year: int | None
+    potentially_outdated: bool
+    verified: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class ClinicalBookResponse(BaseModel):
+    id: uuid.UUID
+    title: str
+    edition: str | None
+    publication_year: int | None
+    original_filename: str
+    status: str
+    page_count: int
+    processed_pages: int
+    processing_error: str | None
+    potentially_outdated: bool
+    draft_count: int
+    verified_count: int
+    created_at: datetime
+
+
+class ClinicalBookUpdate(BaseModel):
+    potentially_outdated: bool
+
+
 class SaleLineCreate(BaseModel):
     description: str = Field(min_length=1, max_length=500)
     quantity: int = Field(gt=0, le=1_000_000)

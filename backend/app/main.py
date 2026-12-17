@@ -15,6 +15,9 @@ import uuid
 import gc
 import httpx
 import re
+import zipfile
+import stat
+from pathlib import PurePosixPath
 from zoneinfo import ZoneInfo
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -24,7 +27,7 @@ from cryptography.hazmat.primitives import hashes
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 
-from fastapi import Depends, FastAPI, HTTPException, Query, status, UploadFile, File, Header
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, status, UploadFile, File, Header, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, FileResponse
 from openpyxl import Workbook
@@ -42,6 +45,9 @@ from app.models import (
     Account,
     CardTransaction,
     CashSession,
+    ClinicalDiagnosisAlias,
+    ClinicalReferenceBook,
+    ClinicalTreatment,
     SmsCampaign,
     SmsMessage,
     SyncOperation,
@@ -90,6 +96,11 @@ from app.schemas import (
     MedicineUpdate,
     PurchaseOrderCreate,
     PurchaseOrderResponse,
+    ClinicalBookResponse,
+    ClinicalBookUpdate,
+    ClinicalTreatmentCreate,
+    ClinicalTreatmentResponse,
+    ClinicalTreatmentUpdate,
     SupplierCreate,
     SupplierResponse,
     SupplierPaymentCreate,
@@ -99,6 +110,13 @@ from app.medicine_import import (
     MAX_FILE_BYTES,
     MedicineFileError,
     extract_medicines,
+)
+from app.clinical_reference_service import (
+    normalize_diagnosis,
+    process_clinical_reference_book,
+    refresh_treatment_aliases,
+    reference_storage_directory,
+    treatment_dedupe_key,
 )
 
 BUSINESS_TIMEZONE = ZoneInfo("Asia/Riyadh")
@@ -2099,6 +2117,588 @@ def list_sync_operations(
     return query.order_by(SyncOperation.created_at.desc()).all()
 
 
+def clinical_book_response(db: Session, book: ClinicalReferenceBook) -> dict:
+    counts = (
+        db.query(ClinicalTreatment.verified, func.count(ClinicalTreatment.id))
+        .filter(ClinicalTreatment.reference_book_id == book.id)
+        .group_by(ClinicalTreatment.verified)
+        .all()
+    )
+    count_by_status = {verified: count for verified, count in counts}
+    return {
+        "id": book.id,
+        "title": book.title,
+        "edition": book.edition,
+        "publication_year": book.publication_year,
+        "original_filename": book.original_filename,
+        "status": book.status,
+        "page_count": book.page_count,
+        "processed_pages": book.processed_pages,
+        "processing_error": book.processing_error,
+        "potentially_outdated": book.potentially_outdated,
+        "draft_count": count_by_status.get(False, 0),
+        "verified_count": count_by_status.get(True, 0),
+        "created_at": book.created_at,
+    }
+
+
+def clinical_treatment_response(
+    db: Session,
+    treatment: ClinicalTreatment,
+    book: ClinicalReferenceBook | None = None,
+    synonyms: list[str] | None = None,
+) -> dict:
+    book = book or db.get(ClinicalReferenceBook, treatment.reference_book_id)
+    if synonyms is None:
+        aliases = (
+            db.query(ClinicalDiagnosisAlias.name)
+            .filter(ClinicalDiagnosisAlias.treatment_id == treatment.id)
+            .order_by(ClinicalDiagnosisAlias.name)
+            .all()
+        )
+        synonyms = [alias[0] for alias in aliases]
+    return {
+        "id": treatment.id,
+        "reference_book_id": treatment.reference_book_id,
+        "diagnosis": treatment.diagnosis,
+        "synonyms": synonyms,
+        "generic_name": treatment.generic_name,
+        "brand_name": treatment.brand_name,
+        "strength": treatment.strength,
+        "dose": treatment.dose,
+        "route": treatment.route,
+        "frequency": treatment.frequency,
+        "duration": treatment.duration,
+        "patient_category": treatment.patient_category,
+        "weight_based_dose": treatment.weight_based_dose,
+        "treatment_option": treatment.treatment_option,
+        "maximum_dose": treatment.maximum_dose,
+        "safety_notes": treatment.safety_notes,
+        "source_page": treatment.source_page,
+        "reference_title": book.title if book else "Unknown reference",
+        "reference_edition": book.edition if book else None,
+        "reference_year": book.publication_year if book else None,
+        "potentially_outdated": book.potentially_outdated if book else False,
+        "verified": treatment.verified,
+        "created_at": treatment.created_at,
+        "updated_at": treatment.updated_at,
+    }
+
+
+@app.post("/api/clinical-reference/books", response_model=ClinicalBookResponse, status_code=202)
+async def upload_clinical_reference_book(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    title: str = Form(min_length=1, max_length=250),
+    edition: str | None = Form(default=None, max_length=100),
+    publication_year: int | None = Form(default=None, ge=1800, le=2200),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist")),
+):
+    max_bytes = 150 * 1024 * 1024
+    storage_dir = reference_storage_directory()
+    book_id = uuid.uuid4()
+    destination = storage_dir / f"{book_id}.pdf"
+    digest = hashlib.sha256()
+    uploaded_bytes = 0
+    signature = b""
+    upload_complete = False
+    try:
+        with destination.open("wb") as target:
+            while chunk := await file.read(1024 * 1024):
+                uploaded_bytes += len(chunk)
+                if uploaded_bytes > max_bytes:
+                    raise HTTPException(status_code=413, detail="PDF exceeds the 150 MB upload limit")
+                if len(signature) < 5:
+                    signature += chunk[: 5 - len(signature)]
+                digest.update(chunk)
+                target.write(chunk)
+        upload_complete = True
+    finally:
+        await file.close()
+        if not upload_complete:
+            destination.unlink(missing_ok=True)
+
+    if signature != b"%PDF-":
+        destination.unlink(missing_ok=True)
+        raise HTTPException(status_code=415, detail="The uploaded file is not a valid PDF")
+    if not title.strip():
+        destination.unlink(missing_ok=True)
+        raise HTTPException(status_code=422, detail="Reference title cannot be blank")
+
+    content_sha256 = digest.hexdigest()
+    existing = (
+        db.query(ClinicalReferenceBook)
+        .filter(ClinicalReferenceBook.content_sha256 == content_sha256)
+        .first()
+    )
+    if existing:
+        destination.unlink(missing_ok=True)
+        return clinical_book_response(db, existing)
+
+    original_filename = Path(file.filename or "reference.pdf").name[:255]
+    book = ClinicalReferenceBook(
+        id=book_id,
+        title=title.strip(),
+        edition=edition.strip() if edition and edition.strip() else None,
+        publication_year=publication_year,
+        original_filename=original_filename,
+        stored_path=str(destination),
+        content_sha256=content_sha256,
+        status="queued",
+        page_count=0,
+        processed_pages=0,
+        potentially_outdated=False,
+    )
+    db.add(book)
+    try:
+        db.commit()
+        db.refresh(book)
+    except IntegrityError:
+        db.rollback()
+        destination.unlink(missing_ok=True)
+        existing = (
+            db.query(ClinicalReferenceBook)
+            .filter(ClinicalReferenceBook.content_sha256 == content_sha256)
+            .first()
+        )
+        if not existing:
+            raise
+        book = existing
+    if book.id == book_id and book.status == "queued":
+        background_tasks.add_task(process_clinical_reference_book, str(book.id))
+    return clinical_book_response(db, book)
+
+
+@app.get("/api/clinical-reference/books", response_model=list[ClinicalBookResponse])
+def list_clinical_reference_books(
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist")),
+):
+    books = db.query(ClinicalReferenceBook).order_by(ClinicalReferenceBook.created_at.desc()).all()
+    return [clinical_book_response(db, book) for book in books]
+
+
+@app.patch("/api/clinical-reference/books/{book_id}", response_model=ClinicalBookResponse)
+def update_clinical_reference_book(
+    book_id: uuid.UUID,
+    payload: ClinicalBookUpdate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist")),
+):
+    book = db.get(ClinicalReferenceBook, book_id)
+    if not book:
+        raise HTTPException(status_code=404, detail="Reference book not found")
+    book.potentially_outdated = payload.potentially_outdated
+    db.commit()
+    db.refresh(book)
+    return clinical_book_response(db, book)
+
+
+@app.post(
+    "/api/clinical-reference/books/{book_id}/retry",
+    response_model=ClinicalBookResponse,
+    status_code=202,
+)
+def retry_clinical_reference_processing(
+    book_id: uuid.UUID,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist")),
+):
+    book = db.get(ClinicalReferenceBook, book_id)
+    if not book:
+        raise HTTPException(status_code=404, detail="Reference book not found")
+    if book.status != "failed":
+        raise HTTPException(status_code=409, detail="Only failed reference scans can be retried")
+    book.status = "queued"
+    book.processed_pages = 0
+    book.processing_error = None
+    db.commit()
+    db.refresh(book)
+    background_tasks.add_task(process_clinical_reference_book, str(book.id))
+    return clinical_book_response(db, book)
+
+
+@app.delete("/api/clinical-reference/books/{book_id}")
+def delete_clinical_reference_book(
+    book_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist")),
+):
+    book = db.get(ClinicalReferenceBook, book_id)
+    if not book:
+        raise HTTPException(status_code=404, detail="Reference book not found")
+    verified_count = db.query(ClinicalTreatment.id).filter(
+        ClinicalTreatment.reference_book_id == book.id,
+        ClinicalTreatment.verified.is_(True),
+    ).count()
+    if verified_count:
+        raise HTTPException(
+            status_code=409,
+            detail="Remove or unverify its published treatments before deleting this book",
+        )
+    draft_ids = db.query(ClinicalTreatment.id).filter(
+        ClinicalTreatment.reference_book_id == book.id
+    )
+    db.query(ClinicalDiagnosisAlias).filter(
+        ClinicalDiagnosisAlias.treatment_id.in_(draft_ids)
+    ).delete(synchronize_session=False)
+    db.query(ClinicalTreatment).filter(
+        ClinicalTreatment.reference_book_id == book.id
+    ).delete(synchronize_session=False)
+    stored_path = Path(book.stored_path)
+    db.delete(book)
+    db.commit()
+    stored_path.unlink(missing_ok=True)
+    return {"deleted": True}
+
+
+@app.get(
+    "/api/clinical-reference/books/{book_id}/treatments",
+    response_model=list[ClinicalTreatmentResponse],
+)
+def list_clinical_reference_treatments(
+    book_id: uuid.UUID,
+    review_status: str = Query(default="draft", pattern="^(draft|verified|all)$"),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist")),
+):
+    book = db.get(ClinicalReferenceBook, book_id)
+    if not book:
+        raise HTTPException(status_code=404, detail="Reference book not found")
+    query = db.query(ClinicalTreatment).filter(
+        ClinicalTreatment.reference_book_id == book_id
+    )
+    if review_status == "draft":
+        query = query.filter(ClinicalTreatment.verified.is_(False))
+    elif review_status == "verified":
+        query = query.filter(ClinicalTreatment.verified.is_(True))
+    treatments = query.order_by(ClinicalTreatment.source_page, ClinicalTreatment.diagnosis).all()
+    return [
+        clinical_treatment_response(db, treatment, book)
+        for treatment in treatments
+    ]
+
+
+@app.post(
+    "/api/clinical-reference/treatments",
+    response_model=ClinicalTreatmentResponse,
+    status_code=201,
+)
+def create_clinical_reference_treatment(
+    payload: ClinicalTreatmentCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist")),
+):
+    book = db.get(ClinicalReferenceBook, payload.reference_book_id)
+    if not book:
+        raise HTTPException(status_code=404, detail="Reference book not found")
+    if payload.source_page > book.page_count and book.page_count:
+        raise HTTPException(status_code=422, detail="Source page is outside the uploaded book")
+    if not payload.diagnosis.strip() or not payload.generic_name.strip():
+        raise HTTPException(status_code=422, detail="Diagnosis and generic medication name cannot be blank")
+    values = payload.model_dump()
+    treatment = ClinicalTreatment(
+        reference_book_id=payload.reference_book_id,
+        diagnosis=payload.diagnosis.strip(),
+        normalized_diagnosis=normalize_diagnosis(payload.diagnosis),
+        generic_name=payload.generic_name.strip(),
+        brand_name=payload.brand_name,
+        strength=payload.strength,
+        dose=payload.dose,
+        route=payload.route,
+        frequency=payload.frequency,
+        duration=payload.duration,
+        patient_category=payload.patient_category,
+        weight_based_dose=payload.weight_based_dose,
+        treatment_option=payload.treatment_option,
+        maximum_dose=payload.maximum_dose,
+        safety_notes=payload.safety_notes,
+        source_page=payload.source_page,
+        verified=payload.verified,
+        dedupe_key=treatment_dedupe_key(values),
+    )
+    db.add(treatment)
+    try:
+        db.flush()
+        refresh_treatment_aliases(db, treatment, payload.synonyms)
+        db.commit()
+        db.refresh(treatment)
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="An identical diagnosis and regimen already exists for this reference",
+        ) from exc
+    return clinical_treatment_response(db, treatment, book)
+
+
+@app.patch(
+    "/api/clinical-reference/treatments/{treatment_id}",
+    response_model=ClinicalTreatmentResponse,
+)
+def update_clinical_reference_treatment(
+    treatment_id: uuid.UUID,
+    payload: ClinicalTreatmentUpdate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist")),
+):
+    treatment = db.get(ClinicalTreatment, treatment_id)
+    if not treatment:
+        raise HTTPException(status_code=404, detail="Treatment record not found")
+    changes = payload.model_dump(exclude_unset=True)
+    synonyms = changes.pop("synonyms", None)
+    book = db.get(ClinicalReferenceBook, treatment.reference_book_id)
+    if (
+        changes.get("source_page") is not None
+        and book
+        and book.page_count
+        and changes["source_page"] > book.page_count
+    ):
+        raise HTTPException(status_code=422, detail="Source page is outside the uploaded book")
+    if changes.get("diagnosis") is not None:
+        changes["diagnosis"] = changes["diagnosis"].strip()
+        if not changes["diagnosis"]:
+            raise HTTPException(status_code=422, detail="Diagnosis cannot be blank")
+        changes["normalized_diagnosis"] = normalize_diagnosis(changes["diagnosis"])
+    if changes.get("generic_name") is not None:
+        changes["generic_name"] = changes["generic_name"].strip()
+        if not changes["generic_name"]:
+            raise HTTPException(status_code=422, detail="Generic medication name cannot be blank")
+    for field, value in changes.items():
+        setattr(treatment, field, value)
+    if synonyms is not None:
+        refresh_treatment_aliases(db, treatment, synonyms)
+    treatment.dedupe_key = treatment_dedupe_key(
+        {
+            "diagnosis": treatment.diagnosis,
+            "generic_name": treatment.generic_name,
+            "brand_name": treatment.brand_name,
+            "strength": treatment.strength,
+            "dose": treatment.dose,
+            "route": treatment.route,
+            "frequency": treatment.frequency,
+            "duration": treatment.duration,
+            "patient_category": treatment.patient_category,
+            "weight_based_dose": treatment.weight_based_dose,
+            "treatment_option": treatment.treatment_option,
+            "maximum_dose": treatment.maximum_dose,
+            "safety_notes": treatment.safety_notes,
+        }
+    )
+    try:
+        db.commit()
+        db.refresh(treatment)
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="An identical diagnosis and regimen already exists for this reference",
+        ) from exc
+    return clinical_treatment_response(db, treatment, book)
+
+
+@app.delete("/api/clinical-reference/treatments/{treatment_id}")
+def delete_clinical_reference_treatment(
+    treatment_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist")),
+):
+    treatment = db.get(ClinicalTreatment, treatment_id)
+    if not treatment:
+        raise HTTPException(status_code=404, detail="Treatment record not found")
+    db.query(ClinicalDiagnosisAlias).filter(
+        ClinicalDiagnosisAlias.treatment_id == treatment.id
+    ).delete(synchronize_session=False)
+    db.delete(treatment)
+    db.commit()
+    return {"deleted": True}
+
+
+@app.get(
+    "/api/clinical-reference/search",
+    response_model=list[ClinicalTreatmentResponse],
+)
+def search_clinical_reference_treatments(
+    q: str = Query(min_length=1, max_length=250),
+    category: str = Query(default="all", pattern="^(adult|pediatric|pregnancy|all)$"),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist")),
+):
+    normalized = normalize_diagnosis(q)
+    if len(normalized) < 2:
+        return []
+    prefix_pattern = (
+        normalized.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    )
+    alias_ids = db.query(ClinicalDiagnosisAlias.treatment_id).filter(
+        ClinicalDiagnosisAlias.normalized_name.like(prefix_pattern, escape="\\")
+    )
+    query = (
+        db.query(ClinicalTreatment, ClinicalReferenceBook)
+        .join(ClinicalReferenceBook, ClinicalTreatment.reference_book_id == ClinicalReferenceBook.id)
+        .filter(
+            ClinicalTreatment.verified.is_(True),
+            or_(
+                ClinicalTreatment.normalized_diagnosis == normalized,
+                ClinicalTreatment.normalized_diagnosis.like(prefix_pattern, escape="\\"),
+                ClinicalTreatment.id.in_(alias_ids),
+            ),
+        )
+    )
+    if category != "all":
+        query = query.filter(ClinicalTreatment.patient_category == category)
+    rows = (
+        query.order_by(
+            ClinicalReferenceBook.publication_year.desc().nullslast(),
+            ClinicalReferenceBook.created_at.desc(),
+            ClinicalTreatment.treatment_option,
+        )
+        .limit(100)
+        .all()
+    )
+    aliases_by_treatment: dict[uuid.UUID, list[str]] = {}
+    if rows:
+        treatment_ids = [treatment.id for treatment, _ in rows]
+        alias_rows = (
+            db.query(ClinicalDiagnosisAlias.treatment_id, ClinicalDiagnosisAlias.name)
+            .filter(ClinicalDiagnosisAlias.treatment_id.in_(treatment_ids))
+            .order_by(ClinicalDiagnosisAlias.name)
+            .all()
+        )
+        for treatment_id, name in alias_rows:
+            aliases_by_treatment.setdefault(treatment_id, []).append(name)
+    return [
+        clinical_treatment_response(
+            db,
+            treatment,
+            book,
+            aliases_by_treatment.get(treatment.id, []),
+        )
+        for treatment, book in rows
+    ]
+
+
+@app.get("/api/clinical-reference/treatments/{treatment_id}/export.pdf")
+def export_clinical_reference_treatment_pdf(
+    treatment_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist")),
+):
+    treatment = db.get(ClinicalTreatment, treatment_id)
+    if not treatment or not treatment.verified:
+        raise HTTPException(status_code=404, detail="Verified treatment record not found")
+    book = db.get(ClinicalReferenceBook, treatment.reference_book_id)
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    output = BytesIO()
+    document = SimpleDocTemplate(
+        output,
+        pagesize=A4,
+        rightMargin=20 * mm,
+        leftMargin=20 * mm,
+        topMargin=18 * mm,
+        bottomMargin=18 * mm,
+        title="Clinical Treatment Reference",
+    )
+    styles = getSampleStyleSheet()
+    font_directory = Path(os.environ.get("WINDIR", "C:\\Windows")) / "Fonts"
+    regular_font_path = font_directory / "times.ttf"
+    bold_font_path = font_directory / "timesbd.ttf"
+    if regular_font_path.is_file() and bold_font_path.is_file():
+        regular_font = "ClinicalTimesNewRoman"
+        bold_font = "ClinicalTimesNewRoman-Bold"
+        if regular_font not in pdfmetrics.getRegisteredFontNames():
+            pdfmetrics.registerFont(TTFont(regular_font, str(regular_font_path)))
+        if bold_font not in pdfmetrics.getRegisteredFontNames():
+            pdfmetrics.registerFont(TTFont(bold_font, str(bold_font_path)))
+        pdfmetrics.registerFontFamily(
+            regular_font,
+            normal=regular_font,
+            bold=bold_font,
+            italic=regular_font,
+            boldItalic=bold_font,
+        )
+    else:
+        regular_font = "Times-Roman"
+        bold_font = "Times-Bold"
+    styles["Title"].fontName = bold_font
+    body_style = ParagraphStyle(
+        "ClinicalReferenceBody",
+        parent=styles["BodyText"],
+        fontName=regular_font,
+        leading=16,
+    )
+    escape = lambda value: str(value or "Not specified in reference").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    story = [
+        Paragraph("CLINICAL TREATMENT REFERENCE", styles["Title"]),
+        Spacer(1, 8),
+        Paragraph(
+            "<b>Clinical reference only — not an authorized prescription. "
+            "Pharmacist verification required.</b>",
+            body_style,
+        ),
+        Spacer(1, 12),
+        Paragraph(f"<b>Diagnosis:</b> {escape(treatment.diagnosis)}", body_style),
+        Spacer(1, 8),
+    ]
+    fields = [
+        ("Medication", " ".join(filter(None, (treatment.generic_name, treatment.strength)))),
+        ("Brand", treatment.brand_name),
+        ("Treatment option", treatment.treatment_option),
+        ("Dose", treatment.dose),
+        ("Route", treatment.route),
+        ("Frequency", treatment.frequency),
+        ("Duration", treatment.duration),
+        ("Patient category", treatment.patient_category),
+        ("Weight-based dose", treatment.weight_based_dose),
+        ("Maximum dose", treatment.maximum_dose),
+        ("Safety note", treatment.safety_notes),
+    ]
+    table = Table(
+        [[Paragraph(f"<b>{escape(label)}</b>", body_style), Paragraph(escape(value), body_style)]
+         for label, value in fields],
+        colWidths=[42 * mm, 125 * mm],
+    )
+    table.setStyle(TableStyle([
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("BACKGROUND", (0, 0), (0, -1), colors.whitesmoke),
+        ("LEFTPADDING", (0, 0), (-1, -1), 7),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 7),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.extend([
+        table,
+        Spacer(1, 12),
+        Paragraph(
+            f"<b>Reference:</b> {escape(book.title if book else '')}; "
+            f"{escape(book.edition if book else '')}; page {treatment.source_page}.",
+            body_style,
+        ),
+        Paragraph(
+            f"Publication year: {escape(book.publication_year if book else None)}. "
+            f"{'Marked potentially outdated.' if book and book.potentially_outdated else ''}",
+            body_style,
+        ),
+    ])
+    document.build(story)
+    output.seek(0)
+    return StreamingResponse(
+        output,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="clinical-reference-{treatment.id}.pdf"'},
+    )
+
+
 @app.get("/api/sync/status")
 def sync_status(db: Session = Depends(get_db)):
     operations = db.query(SyncOperation).all()
@@ -2425,6 +3025,8 @@ def create_encrypted_backup(
     name_suffix: str = Query(default="", max_length=80),
     user: User = Depends(get_current_user),
 ):
+    if engine.url.get_backend_name() != "sqlite":
+        raise HTTPException(status_code=501, detail="Encrypted file backups currently require SQLite")
     backup_dir = Path("backups")
     backup_dir.mkdir(parents=True, exist_ok=True)
     now = datetime.now(timezone.utc)
@@ -2439,20 +3041,48 @@ def create_encrypted_backup(
     if safe_suffix:
         backup_name = f"{date_label} - {safe_suffix}"
     raw_path = backup_dir / f"{backup_name}.db"
-
-    source = sqlite3.connect("data/skemtron.db")
-    destination = sqlite3.connect(raw_path)
-    source.backup(destination)
-    destination.close()
-    source.close()
+    archive_path = backup_dir / f"{backup_name}.zip"
+    database_path = Path(engine.url.database or "data/skemtron.db")
+    try:
+        source = sqlite3.connect(database_path)
+        destination = sqlite3.connect(raw_path)
+        try:
+            source.backup(destination)
+        finally:
+            destination.close()
+            source.close()
+        with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.write(raw_path, "database.sqlite")
+            with SessionLocal() as db:
+                books = db.query(ClinicalReferenceBook).all()
+                archived_names = set()
+                for book in books:
+                    source_path = Path(book.stored_path)
+                    if not source_path.is_file():
+                        raise HTTPException(
+                            status_code=500,
+                            detail=f"Reference PDF is missing from storage: {book.original_filename}",
+                        )
+                    archive_name = f"clinical-references/{source_path.name}"
+                    if archive_name in archived_names or source_path.suffix.lower() != ".pdf":
+                        raise HTTPException(
+                            status_code=500,
+                            detail="A clinical reference file has an invalid or duplicate stored name",
+                        )
+                    archived_names.add(archive_name)
+                    archive.write(source_path, archive_name)
+        raw = archive_path.read_bytes()
+    finally:
+        raw_path.unlink(missing_ok=True)
+        archive_path.unlink(missing_ok=True)
     gc.collect()
 
-    raw = raw_path.read_bytes()
     salt = secrets.token_bytes(16)
     nonce = secrets.token_bytes(12)
     encrypted = AESGCM(derive_backup_key(passphrase, salt)).encrypt(nonce, raw, None)
-    package = b"SKEMTRON1" + salt + nonce + encrypted
-    raw_path.unlink()
+    package = b"SKEMTRON2" + salt + nonce + encrypted
+    if len(package) > 512 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Encrypted backup exceeds the 512 MB package limit")
 
     filename = f"{backup_name}.skemtron"
     output_path = backup_dir / filename
@@ -2511,11 +3141,18 @@ async def restore_encrypted_backup(
     if not passphrase or len(passphrase) < 12:
         raise HTTPException(status_code=400, detail="Passphrase is too short")
 
-    package = await file.read(32 * 1024 * 1024)
-    if not package.startswith(b"SKEMTRON1"):
+    max_package_bytes = 512 * 1024 * 1024
+    package = await file.read(max_package_bytes + 1)
+    if len(package) > max_package_bytes:
+        raise HTTPException(status_code=413, detail="Encrypted backup exceeds the 512 MB restore limit")
+    if package.startswith(b"SKEMTRON2"):
+        package_version = b"SKEMTRON2"
+    elif package.startswith(b"SKEMTRON1"):
+        package_version = b"SKEMTRON1"
+    else:
         raise HTTPException(status_code=400, detail="Unrecognized encrypted backup")
 
-    payload = package[len(b"SKEMTRON1"):]
+    payload = package[len(package_version):]
     if len(payload) < 28:
         raise HTTPException(status_code=400, detail="Incomplete encrypted backup")
     salt, nonce, encrypted = payload[:16], payload[16:28], payload[28:]
@@ -2525,20 +3162,79 @@ async def restore_encrypted_backup(
     except Exception as exc:
         raise HTTPException(status_code=401, detail="Invalid passphrase or corrupted backup") from exc
 
-    verification_path = Path("backups") / "restore-verification.db"
-    verification_path.write_bytes(raw)
-    try:
-        with sqlite3.connect(verification_path) as verification:
-            verification.execute("PRAGMA integrity_check").fetchone()
-    except sqlite3.DatabaseError as exc:
-        verification_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=400, detail="Backup database integrity check failed") from exc
+    backup_dir = Path("backups")
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="skemtron-restore-", dir=backup_dir) as temporary_directory:
+        staging = Path(temporary_directory)
+        verification_path = staging / "restore-verification.db"
+        staged_references = staging / "clinical-references"
+        if package_version == b"SKEMTRON1":
+            verification_path.write_bytes(raw)
+        else:
+            try:
+                with zipfile.ZipFile(BytesIO(raw)) as archive:
+                    members = archive.infolist()
+                    if sum(member.file_size for member in members) > 1024 * 1024 * 1024:
+                        raise HTTPException(status_code=413, detail="Backup contents exceed the 1 GB restore limit")
+                    database_member = None
+                    reference_members = []
+                    seen_names = set()
+                    for member in members:
+                        if member.is_dir():
+                            continue
+                        member_path = PurePosixPath(member.filename)
+                        if (
+                            member.filename in seen_names
+                            or member_path.is_absolute()
+                            or ".." in member_path.parts
+                            or member.external_attr >> 16 & 0o170000 == stat.S_IFLNK
+                            or member.flag_bits & 0x1
+                        ):
+                            raise HTTPException(status_code=400, detail="Backup contains an invalid archive path")
+                        seen_names.add(member.filename)
+                        if member.filename == "database.sqlite":
+                            database_member = member
+                        elif (
+                            len(member_path.parts) == 2
+                            and member_path.parts[0] == "clinical-references"
+                            and member_path.suffix.lower() == ".pdf"
+                        ):
+                            reference_members.append(member)
+                        else:
+                            raise HTTPException(status_code=400, detail="Backup contains an unsupported archive entry")
+                    if database_member is None:
+                        raise HTTPException(status_code=400, detail="Backup does not contain its database")
+                    with archive.open(database_member) as source, verification_path.open("wb") as target:
+                        shutil.copyfileobj(source, target)
+                    for member in reference_members:
+                        staged_references.mkdir(parents=True, exist_ok=True)
+                        target_path = staged_references / PurePosixPath(member.filename).name
+                        with archive.open(member) as source, target_path.open("wb") as target:
+                            shutil.copyfileobj(source, target)
+                        with target_path.open("rb") as source:
+                            if source.read(5) != b"%PDF-":
+                                raise HTTPException(status_code=400, detail="Backup contains an invalid reference PDF")
+            except zipfile.BadZipFile as exc:
+                raise HTTPException(status_code=400, detail="Backup archive is corrupted") from exc
+            except (KeyError, OSError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail="Backup archive could not be read") from exc
 
-    engine.dispose()
-    destination = Path("data/skemtron.db")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(verification_path, destination)
-    verification_path.unlink(missing_ok=True)
+        try:
+            with sqlite3.connect(verification_path) as verification:
+                integrity = verification.execute("PRAGMA integrity_check").fetchone()
+                if not integrity or integrity[0] != "ok":
+                    raise sqlite3.DatabaseError("SQLite integrity check failed")
+        except sqlite3.DatabaseError as exc:
+            raise HTTPException(status_code=400, detail="Backup database integrity check failed") from exc
+
+        if staged_references.is_dir():
+            reference_directory = reference_storage_directory()
+            for source_path in staged_references.iterdir():
+                shutil.copy2(source_path, reference_directory / source_path.name)
+        engine.dispose()
+        destination = Path(engine.url.database or "data/skemtron.db")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(verification_path, destination)
     return {"status": "restored", "restored_by": user.username}
 
 
