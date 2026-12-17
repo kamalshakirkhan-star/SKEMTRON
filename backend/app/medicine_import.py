@@ -24,12 +24,20 @@ HEADER_ALIASES = {
         "brand",
         "brandname",
         "tradename",
+        "tradeitem",
+        "item",
+        "itemname",
+        "itemdescription",
         "medicine",
+        "medicines",
         "medicinename",
+        "medication",
+        "medicationname",
         "drug",
         "drugname",
         "product",
         "productname",
+        "description",
         "name",
     },
     "generic_name": {"generic", "genericname", "nonproprietaryname"},
@@ -273,22 +281,54 @@ def _map_rows(rows: list[list[str]]) -> tuple[list[dict[str, str | None]], int]:
     if not nonempty_rows:
         return [], 0
 
-    header_row = nonempty_rows[0]
+    header_row_index = None
     header_map: dict[str, int] = {}
-    for index, cell in enumerate(header_row):
-        normalized = _normalized_header(cell)
-        for field_name, aliases in HEADER_ALIASES.items():
-            if normalized in aliases:
-                header_map[field_name] = index
-                break
-    has_header = "brand_name" in header_map
-    column_map = header_map if has_header else {
-        field_name: index for index, field_name in enumerate(DEFAULT_COLUMN_ORDER)
-    }
+    for row_index, candidate in enumerate(nonempty_rows[:25]):
+        candidate_map: dict[str, int] = {}
+        for index, cell in enumerate(candidate):
+            normalized = _normalized_header(cell)
+            for field_name, aliases in HEADER_ALIASES.items():
+                if normalized in aliases:
+                    candidate_map[field_name] = index
+                    break
+        if "brand_name" in candidate_map:
+            header_row_index = row_index
+            header_map = candidate_map
+            break
+
+    has_header = header_row_index is not None
+    if has_header:
+        column_map = header_map
+        data_rows = nonempty_rows[header_row_index + 1 :]
+    else:
+        column_count = max(len(row) for row in nonempty_rows)
+        column_scores = []
+        for column in range(column_count):
+            numeric_neighbors = 0
+            alpha_count = 0
+            longest_alpha_run = 0
+            current_alpha_run = 0
+            for row in nonempty_rows:
+                value = row[column].strip() if column < len(row) else ""
+                if value and any(character.isalpha() for character in value):
+                    alpha_count += 1
+                    current_alpha_run += 1
+                    longest_alpha_run = max(longest_alpha_run, current_alpha_run)
+                    for neighbor in (column - 1, column + 1):
+                        if 0 <= neighbor < len(row) and re.fullmatch(
+                            r"[+-]?\d+(?:[.,]\d+)?", row[neighbor].strip()
+                        ):
+                            numeric_neighbors += 1
+                else:
+                    current_alpha_run = 0
+            column_scores.append((numeric_neighbors, alpha_count, longest_alpha_run, -column))
+        brand_column = max(range(column_count), key=lambda column: column_scores[column])
+        column_map = {"brand_name": brand_column}
+        data_rows = nonempty_rows
 
     records: list[dict[str, str | None]] = []
     skipped = 0
-    for row in nonempty_rows[1:] if has_header else nonempty_rows:
+    for row in data_rows:
         record: dict[str, str | None] = {}
         for field_name, index in column_map.items():
             value = row[index].strip() if index < len(row) else ""
@@ -360,6 +400,10 @@ def extract_medicines(
             if len(rows) > MAX_ROWS:
                 raise MedicineFileError(f"{filename} exceeds the {MAX_ROWS:,}-row import limit")
             records, skipped = _map_rows(rows)
+            if not records and skipped:
+                result.failures.append(
+                    f"{filename}: no medicine names were recognized. Label a column Medicine Name, Brand, Item Name, or Drug Name."
+                )
             result.records.extend(records)
             result.skipped += skipped
             result.files_read += 1

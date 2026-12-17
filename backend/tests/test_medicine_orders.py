@@ -53,6 +53,18 @@ def make_catalog_xlsx(brand_name: str) -> bytes:
     return output.getvalue()
 
 
+def make_headerless_purchase_list_xlsx(prefix: str) -> bytes:
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append(["", "SAMA AL DAWA #44 MUSHRIFA JEDDAH", "", ""])
+    sheet.append(["", "PURCHASE ORDER 16TH DEC 2026", "", ""])
+    sheet.append(["", "1", f"Tab Emanera 20 mg {prefix}", "3"])
+    sheet.append(["", "2", f"Cream Avalon Alpha Plus {prefix}", "1"])
+    output = BytesIO()
+    workbook.save(output)
+    return output.getvalue()
+
+
 def make_docx(brand_name: str) -> bytes:
     document = f"""<?xml version="1.0" encoding="UTF-8"?>
     <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
@@ -293,6 +305,35 @@ def test_medicine_import_preview_handles_xlsx_docx_zip_and_duplicates():
         db.query(Medicine).filter(
             Medicine.brand_name.in_([catalog_brand, docx_brand])
         ).delete(synchronize_session=False)
+        db.commit()
+
+
+def test_headerless_purchase_order_spreadsheet_can_be_previewed_and_imported():
+    prefix = uuid.uuid4().hex[:8]
+    workbook = make_headerless_purchase_list_xlsx(prefix)
+    preview = client.post(
+        "/api/medicines/import/preview",
+        files=[("files", ("NA List 2.xlsx", workbook, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))],
+    )
+    assert preview.status_code == 200
+    data = preview.json()
+    assert [record["brand_name"] for record in data["records"]] == [
+        f"Tab Emanera 20 mg {prefix}",
+        f"Cream Avalon Alpha Plus {prefix}",
+    ]
+    assert data["skipped"] == 2
+    assert data["failed"] == 0
+
+    imported = client.post(
+        "/api/medicines/import",
+        json={"records": [{key: value for key, value in record.items() if key != "duplicate"} for record in data["records"]]},
+    )
+    assert imported.status_code == 200
+    assert imported.json()["imported"] == 2
+    assert len(client.get("/api/medicines", params={"search": prefix}).json()) == 2
+
+    with SessionLocal() as db:
+        db.query(Medicine).filter(Medicine.brand_name.contains(prefix)).delete(synchronize_session=False)
         db.commit()
 
 
