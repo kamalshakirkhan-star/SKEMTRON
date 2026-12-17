@@ -4,7 +4,12 @@ import uuid
 from fastapi.testclient import TestClient
 from reportlab.pdfgen import canvas
 
-from app.clinical_reference_service import _extract_page_text, extract_explicit_candidates
+from app.clinical_reference_service import (
+    _extract_page_text,
+    extract_explicit_candidates,
+    extract_reference_page,
+    extract_textbook_candidates,
+)
 from app.main import app
 
 
@@ -81,6 +86,58 @@ def test_extraction_only_accepts_explicit_labeled_fields():
     assert [item["dose"] for item in multiple] == ["Fixture dose A", "Fixture dose B"]
 
 
+def test_textbook_prose_candidates_keep_source_fields_and_diagnosis_context():
+    context = {}
+    first_page = (
+        "PIGMENTED NEOPLASMS\n"
+        "BENIGN PIGMENTED LESIONS\n"
+        "4. Freckles & Lentigines\n"
+        "They can be treated with topical"
+    )
+    assert extract_textbook_candidates(first_page, 107, context) == []
+    candidates = extract_textbook_candidates(
+        "retinoids such as 0.1% tretinoin or 0.1% adapalene, hydro\ufffequinone.",
+        108,
+        context,
+    )
+    assert {candidate["generic_name"] for candidate in candidates} == {
+        "Tretinoin",
+        "Adapalene",
+        "Hydroquinone",
+    }
+    tretinoin = next(item for item in candidates if item["generic_name"] == "Tretinoin")
+    assert tretinoin["diagnosis"] == "Freckles & Lentigines"
+    assert tretinoin["strength"] == "0.1%"
+    assert tretinoin["dose"] is None
+    assert tretinoin["route"] is None
+    assert tretinoin["source_page"] == 108
+    assert tretinoin["synonyms"] == ["PIGMENTED NEOPLASMS", "BENIGN PIGMENTED LESIONS"]
+
+    no_treatment = extract_textbook_candidates(
+        "PIGMENTED NEOPLASMS\n1. Fixture condition\n"
+        "General discussion mentions tretinoin in a historical paragraph without dose information.",
+        109,
+        {},
+    )
+    assert no_treatment == []
+
+    concentration = extract_textbook_candidates(
+        "BENIGN LESIONS\n1. Fixture cyst\n"
+        "Inflamed lesions may be treated with intralesional "
+        "triamcinolone acetonide 5-10 mg/mL.",
+        110,
+        {},
+    )[0]
+    assert concentration["strength"] == "5-10 mg/mL"
+    assert concentration["route"] == "intralesional"
+
+
+def test_printed_book_page_is_used_when_present():
+    assert extract_reference_page("108 CMDT 2025 Chapter 6", 143) == 108
+    assert extract_reference_page("DERMATOLOGIC DISORDERS CMDT 2025 107", 142) == 107
+    assert extract_reference_page("No printed page marker", 12) == 12
+
+
 def test_scanned_pdf_page_falls_back_to_ocr(monkeypatch):
     class TextPage:
         def get_text_range(self):
@@ -130,6 +187,32 @@ def test_pdf_upload_review_gate_search_and_source_citations():
     assert book["page_count"] == 1
     assert book["draft_count"] == 1
 
+    rescan = client.post(f"/api/clinical-reference/books/{book['id']}/rescan")
+    assert rescan.status_code == 202
+    rescanned_book = next(
+        row
+        for row in client.get("/api/clinical-reference/books").json()
+        if row["id"] == book["id"]
+    )
+    assert rescanned_book["status"] == "needs_review"
+    assert rescanned_book["draft_count"] == 1
+
+    printed_page_treatment = client.post(
+        "/api/clinical-reference/treatments",
+        json={
+            "reference_book_id": book["id"],
+            "diagnosis": "Printed page fixture",
+            "generic_name": "Fixture compound on printed page",
+            "patient_category": "unspecified",
+            "source_page": 108,
+        },
+    )
+    assert printed_page_treatment.status_code == 201
+    assert printed_page_treatment.json()["source_page"] == 108
+    assert client.delete(
+        f"/api/clinical-reference/treatments/{printed_page_treatment.json()['id']}"
+    ).status_code == 200
+
     draft = client.get(
         f"/api/clinical-reference/books/{book['id']}/treatments",
         params={"review_status": "draft"},
@@ -147,6 +230,14 @@ def test_pdf_upload_review_gate_search_and_source_citations():
         json={"verified": True},
     )
     assert verified.status_code == 200
+    assert client.post(f"/api/clinical-reference/books/{book['id']}/rescan").status_code == 202
+    rescanned_verified_book = next(
+        row
+        for row in client.get("/api/clinical-reference/books").json()
+        if row["id"] == book["id"]
+    )
+    assert rescanned_verified_book["verified_count"] == 1
+
     result = client.get(
         "/api/clinical-reference/search",
         params={"q": "Fixture alias", "category": "adult"},

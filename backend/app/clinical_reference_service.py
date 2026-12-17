@@ -18,6 +18,108 @@ from app.models import (
 MAX_PDF_PAGES = 2_000
 OCR_TEXT_THRESHOLD = 40
 
+TEXTBOOK_MEDICATIONS = {
+    name.casefold(): name
+    for name in (
+        "Acitretin",
+        "Adapalene",
+        "Acyclovir",
+        "Amoxicillin",
+        "Azathioprine",
+        "Bexarotene",
+        "Betamethasone",
+        "Bupivacaine",
+        "Calcipotriol",
+        "Ceftriaxone",
+        "Cephalexin",
+        "Cetirizine",
+        "Clindamycin",
+        "Clobetasol",
+        "Colchicine",
+        "Cyclosporine",
+        "Dapsone",
+        "Dexamethasone",
+        "Diphenhydramine",
+        "Doxycycline",
+        "Doxepin",
+        "Dupilumab",
+        "Fluconazole",
+        "Fluorouracil",
+        "Gabapentin",
+        "Hydrocortisone",
+        "Hydroquinone",
+        "Hydroxychloroquine",
+        "Ivermectin",
+        "Imiquimod",
+        "Ingenol mebutate",
+        "Itraconazole",
+        "Ketoconazole",
+        "Lidocaine",
+        "Loratadine",
+        "Methotrexate",
+        "Minocycline",
+        "Minoxidil",
+        "Mupirocin",
+        "Mycophenolate",
+        "Nicotinamide",
+        "Omalizumab",
+        "Paroxetine",
+        "Permethrin",
+        "Pimecrolimus",
+        "Prednisolone",
+        "Prednisone",
+        "Rifampin",
+        "Spironolactone",
+        "Tacrolimus",
+        "Terbinafine",
+        "Tretinoin",
+        "Triamcinolone",
+        "Triamcinolone acetonide",
+        "Valacyclovir",
+    )
+}
+_TEXTBOOK_MEDICATION_RE = re.compile(
+    r"(?<![A-Za-z0-9])("
+    + "|".join(
+        re.escape(name)
+        for name in sorted(TEXTBOOK_MEDICATIONS, key=len, reverse=True)
+    )
+    + r")(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_AMOUNT_RE = re.compile(
+    r"(?<![\w.])\d+(?:\.\d+)?(?:\s*(?:-|–|to)\s*\d+(?:\.\d+)?)?\s*"
+    r"(?:mcg|μg|mg|g|mL|ml|%|IU|units?)"
+    r"(?:\s*/\s*(?:kg|mL|ml|day|dose))?",
+    re.IGNORECASE,
+)
+_ROUTE_RE = re.compile(
+    r"\b(?:by mouth|orally|oral|intravenously|intravenous|IV|"
+    r"intramuscularly|intramuscular|IM|subcutaneously|subcutaneous|SC|"
+    r"topically|topical|intralesionally|intralesional|inhaled|inhalation|"
+    r"rectally|rectal)\b",
+    re.IGNORECASE,
+)
+_FREQUENCY_RE = re.compile(
+    r"\b(?:once|twice|three times|four times)\s+(?:a|per)?\s*(?:daily|day)|"
+    r"\bevery\s+\d+(?:\s*[-–]\s*\d+)?\s*(?:hours?|hrs?|days?|weeks?)|"
+    r"\b\d+\s+times\s+(?:a|per)\s+day|"
+    r"\bonce daily|twice daily|three times daily|four times daily|"
+    r"\bdaily|weekly|every other day|as needed|at bedtime|nightly\b",
+    re.IGNORECASE,
+)
+_DURATION_RE = re.compile(
+    r"\bfor\s+(?:up to\s+)?\d+(?:\s*[-–]\s*\d+)?\s*"
+    r"(?:days?|weeks?|months?|years?)\b",
+    re.IGNORECASE,
+)
+_TREATMENT_CUE_RE = re.compile(
+    r"\b(?:treated|treat(?:ment)? with|therapy with|administer(?:ed)?|"
+    r"prescrib(?:e|ed)|recommend(?:ed)?|apply|applied|"
+    r"used for (?:field )?treatment|treatment includes?|therapy includes?)\b",
+    re.IGNORECASE,
+)
+
 FIELD_LABELS = {
     "diagnosis": re.compile(r"^(?:diagnosis|condition|indication)$", re.IGNORECASE),
     "generic_name": re.compile(
@@ -164,6 +266,251 @@ def extract_explicit_candidates(text: str, page_number: int) -> list[dict]:
     return candidates
 
 
+def extract_reference_page(text: str, pdf_page_number: int) -> int:
+    page_patterns = (
+        r"\b(\d{1,4})\s+CMDT\s+\d{4}\s+Chapter\b",
+        r"\bCMDT\s+\d{4}\s+(\d{1,4})\b",
+    )
+    for pattern in page_patterns:
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            return int(match.group(1))
+    return pdf_page_number
+
+
+def _normalize_textbook_text(text: str) -> str:
+    text = text.replace("\u00ad", "")
+    text = re.sub(r"(?<=\d)[?\uFFFD](?=\d)", "-", text)
+    text = re.sub(r"(?<=[A-Za-z])[?\uFFFE]\s*(?=[A-Za-z])", "", text)
+    text = re.sub(r"(?<=[a-z])-\s*\r?\n\s*(?=[a-z])", "", text)
+    return text
+
+
+def _textbook_heading(line: str) -> tuple[str, str] | None:
+    line = re.sub(r"^[?*•]+\s*", "", line).strip().rstrip(":").strip()
+    if not line or "CMDT" in line.upper() or line.upper().startswith("CHAPTER "):
+        return None
+    if line.casefold() in {
+        "treatment",
+        "treatments",
+        "treatment options",
+        "treatment and management",
+        "management",
+        "therapy",
+    }:
+        return "treatment", ""
+    if line.casefold() in {
+        "essentials of diagnosis",
+        "clinical findings",
+        "epidemiology",
+        "etiology",
+        "pathogenesis",
+        "diagnosis",
+        "references",
+        "selected references",
+    }:
+        return "stop", ""
+
+    numbered = re.match(r"^\d+[.)]?\s+(.{2,100})$", line)
+    if numbered:
+        title = numbered.group(1).strip()
+        if not re.search(r"[.!?;]$", title) and not re.search(r"\d", title):
+            return "diagnosis", title
+    if (
+        line.isupper()
+        and any(char.isalpha() for char in line)
+        and 4 <= len(line) <= 100
+        and not re.search(r"\d", line)
+    ):
+        return "section", line
+    return None
+
+
+def _sentence_for_match(text: str, start: int, end: int) -> tuple[str, int, int]:
+    def is_boundary(position: int) -> bool:
+        if text[position] == "." and position > 0 and position + 1 < len(text):
+            return not text[position - 1].isdigit() or not text[position + 1].isdigit()
+        return text[position] in ";!?\n"
+
+    left = max(
+        (position for position in range(start) if is_boundary(position)),
+        default=-1,
+    )
+    right = next(
+        (position for position in range(end, len(text)) if is_boundary(position)),
+        len(text),
+    )
+    return text[left + 1 : right].strip(), left + 1, right
+
+
+def _nearest_amount(sentence: str, medication_start: int, medication_end: int) -> str | None:
+    for amount in _AMOUNT_RE.finditer(sentence):
+        if amount.end() <= medication_start:
+            between = sentence[amount.end() : medication_start]
+        elif medication_end <= amount.start():
+            between = sentence[medication_end : amount.start()]
+        else:
+            return amount.group(0).strip()
+        if re.fullmatch(
+            r"[\s,():-]*(?:(?:topical|oral|at|of|dose)\s*)?[\s,():-]*",
+            between,
+            re.IGNORECASE,
+        ):
+            return amount.group(0).strip()
+    return None
+
+
+def extract_textbook_candidates(
+    text: str,
+    page_number: int,
+    context: dict | None = None,
+) -> list[dict]:
+    context = context if context is not None else {}
+    context.setdefault("ancestors", [])
+    context.setdefault("diagnosis", None)
+    context.setdefault("aliases", [])
+    context.setdefault("in_treatment", False)
+    text = _normalize_textbook_text(text)
+    blocks: list[tuple[str, str, list[str], bool]] = []
+    section_lines: list[str] = []
+
+    def save_section() -> None:
+        if section_lines and context["diagnosis"]:
+            blocks.append(
+                (
+                    " ".join(section_lines),
+                    context["diagnosis"],
+                    list(context["aliases"]),
+                    context["in_treatment"],
+                )
+            )
+        section_lines.clear()
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        heading = _textbook_heading(line)
+        if heading:
+            save_section()
+            kind, value = heading
+            if kind == "treatment":
+                context["in_treatment"] = True
+            elif kind == "stop":
+                context["in_treatment"] = False
+            elif kind == "diagnosis":
+                context["in_treatment"] = False
+                context["diagnosis"] = value
+                context["aliases"] = list(context["ancestors"])
+                parenthetical = re.search(r"\(([^()]{2,80})\)", value)
+                if parenthetical:
+                    context["aliases"].append(parenthetical.group(1).strip())
+            elif kind == "section":
+                upper_value = value.upper()
+                context["in_treatment"] = False
+                if upper_value == "PIGMENTED NEOPLASMS":
+                    context["ancestors"] = [value]
+                    context["diagnosis"] = None
+                    context["aliases"] = []
+                elif "PIGMENTED LESIONS" in upper_value:
+                    root = next(
+                        (
+                            item
+                            for item in context["ancestors"]
+                            if item.upper() == "PIGMENTED NEOPLASMS"
+                        ),
+                        None,
+                    )
+                    context["ancestors"] = ([root] if root else []) + [value]
+                    context["diagnosis"] = None
+                    context["aliases"] = []
+                elif upper_value == "NONPIGMENTED NEOPLASMS":
+                    context["ancestors"] = [value]
+                    context["diagnosis"] = None
+                    context["aliases"] = []
+                elif upper_value in {"BENIGN LESIONS", "MALIGNANT & PREMALIGNANT LESIONS"}:
+                    root = context["ancestors"][:1]
+                    context["ancestors"] = root + [value]
+                    context["diagnosis"] = None
+                    context["aliases"] = []
+                else:
+                    context["diagnosis"] = value.title()
+                    context["aliases"] = list(context["ancestors"])
+            continue
+        if context["diagnosis"] and line:
+            section_lines.append(line)
+    save_section()
+
+    candidates = []
+    seen = set()
+    for section, diagnosis, aliases, in_treatment in blocks:
+        section = re.sub(r"\s+", " ", section)
+        has_treatment_cue = in_treatment or bool(_TREATMENT_CUE_RE.search(section))
+        for medication_match in _TEXTBOOK_MEDICATION_RE.finditer(section):
+            medication = TEXTBOOK_MEDICATIONS[medication_match.group(1).casefold()]
+            sentence, sentence_start, _ = _sentence_for_match(
+                section, medication_match.start(), medication_match.end()
+            )
+            local_start = medication_match.start() - sentence_start
+            local_end = medication_match.end() - sentence_start
+            amount = _nearest_amount(sentence, local_start, local_end)
+            if (
+                not has_treatment_cue
+                and not amount
+                and not _AMOUNT_RE.search(sentence)
+            ):
+                continue
+            strength = None
+            dose = None
+            weight_based_dose = None
+            if amount:
+                if re.search(r"%|/\s*m[lL]\b", amount, re.IGNORECASE):
+                    strength = amount
+                else:
+                    dose = amount
+                if re.search(r"/\s*kg\b", amount, re.IGNORECASE):
+                    weight_based_dose = amount
+            route_match = _ROUTE_RE.search(sentence)
+            frequency_match = _FREQUENCY_RE.search(sentence)
+            duration_match = _DURATION_RE.search(sentence)
+            patient_category = "unspecified"
+            has_adult = bool(re.search(r"\badults?\b", sentence, re.IGNORECASE))
+            has_pediatric = bool(
+                re.search(r"\b(?:pediatric|paediatric|children|child)\b", sentence, re.IGNORECASE)
+            )
+            if has_adult != has_pediatric:
+                patient_category = "adult" if has_adult else "pediatric"
+            option = None
+            if re.search(r"\balternative(?:ly)?\b", sentence, re.IGNORECASE):
+                option = "alternative treatment"
+            elif re.search(r"\bfirst[- ]line\b", sentence, re.IGNORECASE):
+                option = "first-line treatment"
+            maximum = re.search(
+                r"\b(?:maximum|max(?:imum)? daily dose)\s*(?:is|of|:)?\s*"
+                + _AMOUNT_RE.pattern,
+                sentence,
+                re.IGNORECASE,
+            )
+            values = {
+                "diagnosis": diagnosis,
+                "generic_name": medication,
+                "strength": strength,
+                "dose": dose,
+                "route": route_match.group(0) if route_match else None,
+                "frequency": frequency_match.group(0) if frequency_match else None,
+                "duration": duration_match.group(0) if duration_match else None,
+                "patient_category": patient_category,
+                "weight_based_dose": weight_based_dose,
+                "treatment_option": option,
+                "maximum_dose": maximum.group(0) if maximum else None,
+                "source_page": page_number,
+                "synonyms": aliases,
+            }
+            key = treatment_dedupe_key(values)
+            if key not in seen:
+                candidates.append(values)
+                seen.add(key)
+    return candidates
+
+
 def reference_storage_directory() -> Path:
     database_name = engine.url.database
     if engine.url.get_backend_name() == "sqlite" and database_name not in (None, "", ":memory:"):
@@ -258,13 +605,22 @@ def process_clinical_reference_book(book_id: str) -> None:
                 raise ValueError(f"PDF has {page_count} pages; the limit is {MAX_PDF_PAGES}.")
             book.page_count = page_count
             db.commit()
+            extraction_context = {}
             for page_index in range(page_count):
                 page = document[page_index]
                 try:
                     text = _extract_page_text(page)
                 finally:
                     page.close()
-                candidates = extract_explicit_candidates(text, page_index + 1)
+                source_page = extract_reference_page(text, page_index + 1)
+                candidates = extract_explicit_candidates(text, source_page)
+                candidates.extend(
+                    extract_textbook_candidates(
+                        text,
+                        source_page,
+                        context=extraction_context,
+                    )
+                )
                 _store_candidates(db, book, candidates)
                 book.processed_pages = page_index + 1
                 if (page_index + 1) % 5 == 0:

@@ -129,6 +129,7 @@ type ModuleName =
 
 const API = "http://127.0.0.1:8000";
 const formatMinor = (amount: number) => (amount / 100).toFixed(2);
+const TOKEN_EXPIRY_KEY = "skemtron_token_expires_at";
 
 const todayOrdinalLabel = () => {
   const now = new Date();
@@ -285,6 +286,7 @@ export default function App() {
 
   const expireSession = () => {
     localStorage.removeItem("skemtron_token");
+    localStorage.removeItem(TOKEN_EXPIRY_KEY);
     setToken("");
     setMessage("Your sign-in has expired. Sign in again to continue; your form entries are preserved.");
   };
@@ -314,6 +316,16 @@ export default function App() {
   useEffect(() => {
     if (!token) return;
     let active = true;
+    const expiresAt = Number(localStorage.getItem(TOKEN_EXPIRY_KEY) || "");
+    let expiryTimer: number | undefined;
+    if (Number.isFinite(expiresAt) && expiresAt > 0) {
+      const remainingMs = expiresAt - Date.now();
+      if (remainingMs <= 0) {
+        expireSession();
+        return;
+      }
+      expiryTimer = window.setTimeout(expireSession, remainingMs);
+    }
     fetch(`${API}/api/auth/me`, {
       headers: { Authorization: `Bearer ${token}` },
     })
@@ -323,6 +335,7 @@ export default function App() {
       .catch(() => undefined);
     return () => {
       active = false;
+      if (expiryTimer !== undefined) window.clearTimeout(expiryTimer);
     };
   }, [token]);
 
@@ -508,6 +521,15 @@ export default function App() {
     }
     const result = await response.json();
     localStorage.setItem("skemtron_token", result.access_token);
+    const expiresInMinutes = Number(result.expires_in_minutes);
+    if (Number.isFinite(expiresInMinutes) && expiresInMinutes > 0) {
+      localStorage.setItem(
+        TOKEN_EXPIRY_KEY,
+        String(Date.now() + expiresInMinutes * 60 * 1000),
+      );
+    } else {
+      localStorage.removeItem(TOKEN_EXPIRY_KEY);
+    }
     setToken(result.access_token);
   };
 
@@ -769,7 +791,7 @@ export default function App() {
           };
           return <button key={item} className={active === item ? "active" : ""} onClick={() => setActive(item)}><span className="nav-icon" aria-hidden="true">{icons[item]}</span>{item}</button>;
         })}</nav>
-        <button className="logout" onClick={() => { localStorage.removeItem("skemtron_token"); setToken(""); }}>Sign out</button>
+        <button className="logout" onClick={() => { localStorage.removeItem("skemtron_token"); localStorage.removeItem(TOKEN_EXPIRY_KEY); setToken(""); }}>Sign out</button>
       </aside>
 
       <section className="content">

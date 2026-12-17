@@ -44,12 +44,14 @@ identify duplicate catalog records before confirmation.
 The **Clinical Treatment Reference** section stores uploaded PDF books locally,
 extracts searchable PDF text, and uses the bundled OCR engine for scanned pages.
 It scans every page (maximum 2,000 pages per file, 150 MB per file) and saves
-only explicitly labelled treatment fields as unpublished review drafts. Because
-clinical prose and tables are not reliably interpreted without making unsafe
-assumptions, unlabelled text is not converted into a regimen; pharmacists can
-enter or correct a treatment from its cited page and must verify it before it
-appears in diagnosis search. Search is local, indexed, and does not call an AI
-or internet service. Missing details are shown as “Not specified in reference”.
+explicitly labelled fields and recognized medication mentions in treatment
+sections as unpublished review drafts. Only values found in the source are
+populated; missing dose, route, frequency, and duration remain unspecified.
+All candidates require pharmacist review and verification before appearing in
+diagnosis search. Completed books can be explicitly rescanned without deleting
+existing drafts or verified records. Search is local, indexed, and does not
+call an AI or internet service. Missing details are shown as “Not specified in
+reference”.
 
 Each treatment remains linked to its reference title, edition, publication
 year, and page. Adult, pediatric, and pregnancy records remain separate;

@@ -352,6 +352,21 @@ export default function ClinicalTreatmentReference({
     }
   }
 
+  async function rescanBook(book: Book) {
+    if (!window.confirm(`Rescan all ${book.page_count} pages of "${book.title}" using the current extraction rules? Existing drafts and verified records will be preserved.`)) return;
+    setBusy(true);
+    setError("");
+    try {
+      await request(`/api/clinical-reference/books/${book.id}/rescan`, { method: "POST" });
+      await loadBooks();
+      setMessage(`Rescanning "${book.title}" in the background.`);
+    } catch (reason) {
+      setError((reason as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function removeBook(book: Book) {
     if (!window.confirm(`Delete "${book.title}" and its unverified extracted drafts?`)) return;
     try {
@@ -515,7 +530,9 @@ export default function ClinicalTreatmentReference({
           <h3>Upload and manage reference books</h3>
           <p className="clinical-help">
             PDF pages are processed locally. Scanned pages use OCR. Only clearly labelled fields are extracted;
-            every candidate stays unpublished until a pharmacist reviews and verifies it.
+            explicit medication mentions in treatment sections are also extracted into unverified candidates.
+            No missing dose, route, frequency, or duration is inferred. Every candidate stays unpublished until
+            a pharmacist reviews and verifies it.
           </p>
         </div>
         <form className="clinical-upload" onSubmit={uploadBook}>
@@ -553,7 +570,7 @@ export default function ClinicalTreatmentReference({
                       ? "Queued for processing"
                       : book.status === "failed"
                         ? `Processing failed: ${book.processing_error || "Unknown error"}`
-                        : `Ready for review · ${book.draft_count} drafts · ${book.verified_count} verified`}
+                        : `Scan complete · ${book.processed_pages}/${book.page_count} pages · ${book.draft_count} drafts · ${book.verified_count} verified`}
                 </small>
               </button>
               <div className="clinical-actions">
@@ -563,6 +580,9 @@ export default function ClinicalTreatmentReference({
                 </label>
                 {book.status === "failed" && (
                   <button type="button" className="secondary-button" onClick={() => retryBook(book)}>Retry scan</button>
+                )}
+                {book.status === "needs_review" && (
+                  <button type="button" className="secondary-button" disabled={busy} onClick={() => rescanBook(book)}>Rescan book</button>
                 )}
                 <button type="button" className="secondary-button" onClick={() => removeBook(book)}>Delete</button>
               </div>
@@ -614,9 +634,11 @@ export default function ClinicalTreatmentReference({
 
           {candidates.length === 0 && !addingNew && (
             <p className="clinical-help">
-              {selectedBook.status === "needs_review"
-                ? "No explicitly labelled treatment records were detected. Add a treatment manually with its exact source page, or review the book and enter only information explicitly stated there."
-                : "No extracted records to review yet."}
+              {selectedBook.status === "needs_review" &&
+                selectedBook.draft_count === 0 &&
+                selectedBook.verified_count === 0
+                ? `Scan complete: ${selectedBook.processed_pages} of ${selectedBook.page_count} pages processed; no explicit medication candidates were detected. Add a treatment manually with its exact source page, or rescan after updating extraction rules.`
+                : "No records match this review filter."}
             </p>
           )}
           <div className="clinical-candidate-list">

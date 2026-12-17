@@ -2320,6 +2320,34 @@ def retry_clinical_reference_processing(
     return clinical_book_response(db, book)
 
 
+@app.post(
+    "/api/clinical-reference/books/{book_id}/rescan",
+    response_model=ClinicalBookResponse,
+    status_code=202,
+)
+def rescan_clinical_reference_book(
+    book_id: uuid.UUID,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist")),
+):
+    book = db.get(ClinicalReferenceBook, book_id)
+    if not book:
+        raise HTTPException(status_code=404, detail="Reference book not found")
+    if book.status != "needs_review":
+        raise HTTPException(
+            status_code=409,
+            detail="Only completed reference scans can be rescanned",
+        )
+    book.status = "queued"
+    book.processed_pages = 0
+    book.processing_error = None
+    db.commit()
+    db.refresh(book)
+    background_tasks.add_task(process_clinical_reference_book, str(book.id))
+    return clinical_book_response(db, book)
+
+
 @app.delete("/api/clinical-reference/books/{book_id}")
 def delete_clinical_reference_book(
     book_id: uuid.UUID,
@@ -2394,8 +2422,6 @@ def create_clinical_reference_treatment(
     book = db.get(ClinicalReferenceBook, payload.reference_book_id)
     if not book:
         raise HTTPException(status_code=404, detail="Reference book not found")
-    if payload.source_page > book.page_count and book.page_count:
-        raise HTTPException(status_code=422, detail="Source page is outside the uploaded book")
     if not payload.diagnosis.strip() or not payload.generic_name.strip():
         raise HTTPException(status_code=422, detail="Diagnosis and generic medication name cannot be blank")
     values = payload.model_dump()
@@ -2450,13 +2476,6 @@ def update_clinical_reference_treatment(
     changes = payload.model_dump(exclude_unset=True)
     synonyms = changes.pop("synonyms", None)
     book = db.get(ClinicalReferenceBook, treatment.reference_book_id)
-    if (
-        changes.get("source_page") is not None
-        and book
-        and book.page_count
-        and changes["source_page"] > book.page_count
-    ):
-        raise HTTPException(status_code=422, detail="Source page is outside the uploaded book")
     if changes.get("diagnosis") is not None:
         changes["diagnosis"] = changes["diagnosis"].strip()
         if not changes["diagnosis"]:
