@@ -1723,8 +1723,9 @@ def search_patient_credit_patients(
     patients = query.order_by(Patient.full_name.asc()).limit(limit).all()
     if not patients:
         return []
-    totals = dict(
-        db.query(
+    totals = {
+        patient_id: (total_minor, outstanding_minor)
+        for patient_id, total_minor, outstanding_minor in db.query(
             PatientCreditTransaction.patient_id,
             func.coalesce(func.sum(PatientCreditTransaction.total_minor), 0),
             func.coalesce(func.sum(PatientCreditTransaction.outstanding_minor), 0),
@@ -1732,7 +1733,7 @@ def search_patient_credit_patients(
         .filter(PatientCreditTransaction.patient_id.in_([patient.id for patient in patients]))
         .group_by(PatientCreditTransaction.patient_id)
         .all()
-    )
+    }
     payments = dict(
         db.query(
             PatientCreditPayment.patient_id,

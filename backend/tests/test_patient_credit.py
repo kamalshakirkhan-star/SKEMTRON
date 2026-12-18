@@ -310,10 +310,23 @@ def test_fifo_payment_spans_oldest_credit_transactions_first():
 
 def test_credit_patient_and_medicine_search_are_reused():
     patient, medicines = create_patient_and_medicines()
+    sale_response = client.post(
+        "/api/credit/sales",
+        json={
+            "patient_id": patient["id"],
+            "idempotency_key": f"credit-search-{uuid.uuid4()}",
+            "lines": [
+                {"medicine_id": medicines[0]["id"], "quantity": 1, "unit_price_minor": 1250},
+            ],
+        },
+    )
+    assert sale_response.status_code == 201
     patient_matches = client.get(
         "/api/credit/patients",
-        params={"search": patient["phone"]},
-    ).json()
+        params={"search": "Credit Test", "limit": 20},
+    )
+    assert patient_matches.status_code == 200
+    patient_matches = patient_matches.json()
     medicine_matches = client.get(
         "/api/medicines",
         params={"search": "Credit 10", "limit": 20},
@@ -328,6 +341,10 @@ def test_credit_patient_and_medicine_search_are_reused():
     ).json()
 
     assert any(item["id"] == patient["id"] for item in patient_matches)
+    patient_match = next(item for item in patient_matches if item["id"] == patient["id"])
+    assert patient_match["total_credit_minor"] == 1250
+    assert patient_match["outstanding_minor"] == 1250
+    assert patient_match["paid_minor"] == 0
     assert any(item["id"] == medicines[0]["id"] for item in medicine_matches)
     assert any(item["id"] == medicines[0]["id"] for item in one_character_medicine_matches)
     assert any(item["id"] == medicines[0]["id"] for item in fuzzy_medicine_matches)
