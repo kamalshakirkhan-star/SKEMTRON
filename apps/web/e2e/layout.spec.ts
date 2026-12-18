@@ -70,6 +70,8 @@ test("key modules fit desktop and responsive window widths", async ({ page }) =>
 
   await page.goto("/");
   await expect(page.locator(".topbar h2")).toHaveText("Management overview");
+  await expect(page.getByRole("button", { name: "Procurement", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Purchase Orders", exact: true })).toBeVisible();
   const patientSearch = page.getByPlaceholder("Search by mobile number, series code, or full name");
   await patientSearch.fill("P");
   await expect(page.locator(".dashboard-finder .autocomplete-option").first()).toBeVisible();
@@ -98,6 +100,7 @@ test("key modules fit desktop and responsive window widths", async ({ page }) =>
       }
     }
   }
+  await expect(page.getByText("Procurement Report", { exact: true })).toHaveCount(0);
 });
 
 test("supplier search results can be selected to filter payment history", async ({ page }) => {

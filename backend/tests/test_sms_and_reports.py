@@ -53,7 +53,6 @@ def test_sales_reports_are_downloadable():
 def test_extended_reports_are_downloadable():
     client = TestClient(app)
     for report in (
-        "procurement",
         "suppliers",
         "patients",
         "cash",
@@ -67,6 +66,14 @@ def test_extended_reports_are_downloadable():
         pdf = client.get(f"/api/reports/{report}.pdf")
         assert excel.status_code == 200
         assert pdf.status_code == 200
+
+
+def test_procurement_endpoints_are_removed():
+    client = TestClient(app)
+    assert client.get("/api/purchase-invoices").status_code == 404
+    assert client.post("/api/purchase-invoices", json={}).status_code == 404
+    assert client.get("/api/reports/procurement.xlsx").status_code == 404
+    assert client.get("/api/reports/procurement.pdf").status_code == 404
 
 
 def test_preview_auto_routes_by_primary_language_and_excludes_unsubscribed():

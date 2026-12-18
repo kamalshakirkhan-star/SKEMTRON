@@ -114,7 +114,6 @@ type ModuleName =
   | "Suppliers"
   | "Purchase Orders"
   | "Medicines"
-  | "Procurement"
   | "Reconciliation"
   | "Reports"
   | "SMS"
@@ -179,16 +178,6 @@ export default function App() {
     vat_number: "",
     representative_name: "",
     representative_phone: "",
-  });
-  const [procurementForm, setProcurementForm] = useState({
-    supplier_id: "",
-    invoice_number: "",
-    invoice_date: new Date().toISOString().slice(0, 10),
-    due_date: "",
-    currency: "PKR",
-    description: "",
-    quantity: "1",
-    line_amount: "",
   });
   const [reconciliationForm, setReconciliationForm] = useState({
     session_date: new Date().toISOString().slice(0, 10),
@@ -726,7 +715,7 @@ export default function App() {
     );
   }
 
-  const modules: ModuleName[] = ["Dashboard", "Patients", "Patient Credit Management", "Suppliers", "Purchase Orders", "Medicines", "Clinical Treatment Reference", "Procurement", "Reconciliation", "Reports", "SMS", "Sync", "Backup", "OCR"];
+  const modules: ModuleName[] = ["Dashboard", "Patients", "Patient Credit Management", "Suppliers", "Purchase Orders", "Medicines", "Clinical Treatment Reference", "Reconciliation", "Reports", "SMS", "Sync", "Backup", "OCR"];
   const outstandingSupplierPayments = supplierPayments.filter((payment) => payment.outstanding_minor > 0);
   const supplierPaymentRows = supplierPayments
     .filter((payment) => !selectedSupplierId || payment.supplier_id === selectedSupplierId)
@@ -769,7 +758,6 @@ export default function App() {
             Suppliers: "▦",
             "Purchase Orders": "▤",
             Medicines: "✚",
-            Procurement: "▣",
             Reconciliation: "≋",
             Reports: "▤",
             SMS: "✉",
@@ -1082,7 +1070,6 @@ export default function App() {
             <div className="report-grid">
               {[
                 ["Daily / Sales Report", "sales"],
-                ["Procurement Report", "procurement"],
                 ["Supplier Statements", "suppliers"],
                 ["Patient Registration", "patients"],
                 ["Cash Reconciliation", "cash"],
@@ -1157,122 +1144,6 @@ export default function App() {
 
         {active === "Medicines" && (
           <MedicineCatalog token={token} onUnauthorized={() => expireSession()} />
-        )}
-
-        {active === "Procurement" && (
-          <form
-            className="card-form wide-form"
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (!procurementForm.supplier_id) {
-                setWorkflowMessage("Select a supplier");
-                return;
-              }
-              const quantity = Number(procurementForm.quantity);
-              const lineAmountMinor = Math.round(Number(procurementForm.line_amount) * 100);
-              postWorkflow("/api/purchase-invoices", {
-                supplier_id: procurementForm.supplier_id,
-                invoice_number: procurementForm.invoice_number,
-                invoice_date: procurementForm.invoice_date,
-                due_date: procurementForm.due_date || null,
-                currency: procurementForm.currency,
-                lines: [{
-                  description: procurementForm.description,
-                  quantity,
-                  unit_price_minor: lineAmountMinor,
-                  tax_minor: 0,
-                }],
-              });
-            }}
-          >
-            <h3>Post purchase invoice</h3>
-            <div className="form-grid">
-              <label>
-                Supplier
-                <select
-                  required
-                  value={procurementForm.supplier_id}
-                  onChange={(e) => setProcurementForm({ ...procurementForm, supplier_id: e.target.value })}
-                >
-                  <option value="">Select supplier</option>
-                  {suppliers.map((supplier) => (
-                    <option key={supplier.id} value={supplier.id}>
-                      {supplier.name} ({supplier.code})
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                Supplier invoice number
-                <input
-                  required
-                  value={procurementForm.invoice_number}
-                  onChange={(e) => setProcurementForm({ ...procurementForm, invoice_number: e.target.value })}
-                />
-              </label>
-              <label>
-                Invoice date
-                <input
-                  type="date"
-                  required
-                  value={procurementForm.invoice_date}
-                  onChange={(e) => setProcurementForm({ ...procurementForm, invoice_date: e.target.value })}
-                />
-              </label>
-              <label>
-                Due date
-                <input
-                  type="date"
-                  value={procurementForm.due_date}
-                  onChange={(e) => setProcurementForm({ ...procurementForm, due_date: e.target.value })}
-                />
-              </label>
-              <label>
-                Currency
-                <select
-                  value={procurementForm.currency}
-                  onChange={(e) => setProcurementForm({ ...procurementForm, currency: e.target.value })}
-                >
-                  <option>PKR</option>
-                  <option>SAR</option>
-                  <option>USD</option>
-                  <option>EUR</option>
-                  <option>GBP</option>
-                </select>
-              </label>
-              <label>
-                Item or service description
-                <input
-                  required
-                  value={procurementForm.description}
-                  onChange={(e) => setProcurementForm({ ...procurementForm, description: e.target.value })}
-                />
-              </label>
-              <label>
-                Quantity
-                <input
-                  type="number"
-                  min="1"
-                  required
-                  value={procurementForm.quantity}
-                  onChange={(e) => setProcurementForm({ ...procurementForm, quantity: e.target.value })}
-                />
-              </label>
-              <label>
-                Line amount
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  required
-                  value={procurementForm.line_amount}
-                  onChange={(e) => setProcurementForm({ ...procurementForm, line_amount: e.target.value })}
-                />
-              </label>
-            </div>
-            <button type="submit">Post invoice</button>
-            <button type="button" onClick={() => window.print()}>Print procurement record</button>
-          </form>
         )}
 
         {active === "Reconciliation" && (

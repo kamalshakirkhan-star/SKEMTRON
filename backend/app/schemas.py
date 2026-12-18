@@ -71,45 +71,6 @@ class SupplierPaymentResponse(SupplierPaymentCreate):
     created_at: datetime
 
 
-class PurchaseLineCreate(BaseModel):
-    description: str = Field(min_length=1, max_length=500)
-    quantity: int = Field(gt=0, le=1_000_000)
-    unit_price_minor: int = Field(ge=0)
-    tax_minor: int = Field(default=0, ge=0)
-
-
-class PurchaseInvoiceCreate(BaseModel):
-    supplier_id: uuid.UUID
-    invoice_number: str = Field(min_length=1, max_length=100)
-    invoice_date: date
-    due_date: date | None = None
-    currency: str = Field(default="PKR", min_length=3, max_length=3)
-    lines: list[PurchaseLineCreate] = Field(min_length=1)
-
-
-class PurchaseLineResponse(PurchaseLineCreate):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: uuid.UUID
-    line_total_minor: int
-
-
-class PurchaseInvoiceResponse(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: uuid.UUID
-    supplier_id: uuid.UUID
-    invoice_number: str
-    invoice_date: date
-    due_date: date | None
-    currency: str
-    subtotal_minor: int
-    tax_minor: int
-    total_minor: int
-    status: str
-    posted_at: datetime | None
-
-
 class MedicineFields(BaseModel):
     brand_name: str = Field(min_length=1, max_length=250)
     generic_name: str | None = Field(default=None, max_length=250)

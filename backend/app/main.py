@@ -65,7 +65,6 @@ from app.models import (
     Medicine,
     Patient,
     PurchaseInvoice,
-    PurchaseInvoiceLine,
     PurchaseOrder,
     PurchaseOrderLine,
     Sale,
@@ -83,8 +82,6 @@ from app.schemas import (
     PatientCreate,
     PatientResponse,
     PatientUpdate,
-    PurchaseInvoiceCreate,
-    PurchaseInvoiceResponse,
     SaleCreate,
     SaleResponse,
     PatientCreditSaleCreate,
@@ -1102,85 +1099,6 @@ def export_purchase_order(
     )
     filename = f"purchase-order-{order.order_number}.xlsx"
     return _workbook_response(workbook, filename)
-
-
-@app.post(
-    "/api/purchase-invoices",
-    response_model=PurchaseInvoiceResponse,
-    status_code=status.HTTP_201_CREATED,
-)
-def create_purchase_invoice(
-    payload: PurchaseInvoiceCreate,
-    db: Session = Depends(get_db),
-    user: User = Depends(require_roles("Accountant", "Manager")),
-):
-    supplier = db.get(Supplier, payload.supplier_id)
-    if not supplier:
-        raise HTTPException(status_code=404, detail="Supplier not found")
-
-    duplicate = (
-        db.query(PurchaseInvoice)
-        .filter(
-            PurchaseInvoice.supplier_id == payload.supplier_id,
-            PurchaseInvoice.invoice_number == payload.invoice_number.strip(),
-        )
-        .first()
-    )
-    if duplicate:
-        raise HTTPException(status_code=409, detail="This supplier invoice number already exists")
-
-    subtotal_minor = sum(
-        line.quantity * line.unit_price_minor for line in payload.lines
-    )
-    tax_minor = sum(line.tax_minor for line in payload.lines)
-
-    invoice = PurchaseInvoice(
-        supplier_id=payload.supplier_id,
-        invoice_number=payload.invoice_number.strip(),
-        invoice_date=payload.invoice_date,
-        due_date=payload.due_date,
-        currency=payload.currency.upper(),
-        subtotal_minor=subtotal_minor,
-        tax_minor=tax_minor,
-        total_minor=subtotal_minor + tax_minor,
-        status="posted",
-        posted_at=datetime.now(timezone.utc),
-    )
-    db.add(invoice)
-    db.flush()
-
-    for line in payload.lines:
-        db.add(
-            PurchaseInvoiceLine(
-                purchase_invoice_id=invoice.id,
-                description=line.description.strip(),
-                quantity=line.quantity,
-                unit_price_minor=line.unit_price_minor,
-                tax_minor=line.tax_minor,
-                line_total_minor=(line.quantity * line.unit_price_minor) + line.tax_minor,
-            )
-        )
-
-    db.commit()
-    db.refresh(invoice)
-    return invoice
-
-
-@app.get("/api/purchase-invoices", response_model=list[PurchaseInvoiceResponse])
-def list_purchase_invoices(
-    supplier_id: str | None = None,
-    db: Session = Depends(get_db),
-):
-    import uuid
-
-    query = db.query(PurchaseInvoice)
-    if supplier_id:
-        try:
-            parsed_supplier_id = uuid.UUID(supplier_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=404, detail="Supplier not found") from exc
-        query = query.filter(PurchaseInvoice.supplier_id == parsed_supplier_id)
-    return query.order_by(PurchaseInvoice.invoice_date.desc()).all()
 
 
 @app.post("/api/sales", response_model=SaleResponse, status_code=status.HTTP_201_CREATED)
@@ -2996,42 +2914,6 @@ def pdf_report(title: str, rows: list[str], filename: str):
     )
 
 
-@app.get("/api/reports/procurement.xlsx")
-def procurement_excel(db: Session = Depends(get_db)):
-    invoices = db.query(PurchaseInvoice).order_by(PurchaseInvoice.invoice_date.desc()).all()
-    suppliers = {supplier.id: supplier.name for supplier in db.query(Supplier).all()}
-    rows = [
-        [
-            invoice.invoice_number,
-            suppliers.get(invoice.supplier_id, ""),
-            invoice.invoice_date,
-            invoice.due_date,
-            invoice.currency,
-            invoice.subtotal_minor,
-            invoice.tax_minor,
-            invoice.total_minor,
-            invoice.status,
-        ]
-        for invoice in invoices
-    ]
-    return excel_report(
-        "Procurement Report",
-        ["Invoice", "Supplier", "Invoice Date", "Due Date", "Currency", "Subtotal", "Tax", "Total", "Status"],
-        rows,
-        "skemtron-procurement.xlsx",
-    )
-
-
-@app.get("/api/reports/procurement.pdf")
-def procurement_pdf(db: Session = Depends(get_db)):
-    invoices = db.query(PurchaseInvoice).order_by(PurchaseInvoice.invoice_date.desc()).all()
-    rows = [
-        f"{invoice.invoice_number} | {invoice.invoice_date} | {invoice.currency} | Total {invoice.total_minor} | {invoice.status}"
-        for invoice in invoices
-    ]
-    return pdf_report("Procurement Report", rows or ["No procurement records"], "skemtron-procurement.pdf")
-
-
 @app.get("/api/reports/suppliers.xlsx")
 def supplier_excel(db: Session = Depends(get_db)):
     suppliers = db.query(Supplier).order_by(Supplier.name.asc()).all()
@@ -3123,13 +3005,13 @@ def journal_excel(db: Session = Depends(get_db)):
 @app.get("/api/reports/profit-loss.xlsx")
 def profit_loss_excel(db: Session = Depends(get_db)):
     sales = db.query(Sale).all()
-    procurement = db.query(PurchaseInvoice).all()
+    purchase_invoices = db.query(PurchaseInvoice).all()
     revenue = sum(sale.total_minor for sale in sales)
-    procurement_cost = sum(invoice.total_minor for invoice in procurement)
-    gross_result = revenue - procurement_cost
+    purchase_cost = sum(invoice.total_minor for invoice in purchase_invoices)
+    gross_result = revenue - purchase_cost
     rows = [
         ["Revenue", revenue],
-        ["Procurement Cost", procurement_cost],
+        ["Supplier Purchase Costs", purchase_cost],
         ["Gross Result", gross_result],
     ]
     return excel_report(
@@ -3208,11 +3090,11 @@ def journal_pdf(db: Session = Depends(get_db)):
 @app.get("/api/reports/profit-loss.pdf")
 def profit_loss_pdf(db: Session = Depends(get_db)):
     revenue = sum(sale.total_minor for sale in db.query(Sale).all())
-    procurement_cost = sum(invoice.total_minor for invoice in db.query(PurchaseInvoice).all())
+    purchase_cost = sum(invoice.total_minor for invoice in db.query(PurchaseInvoice).all())
     rows = [
         f"Revenue: {revenue}",
-        f"Procurement Cost: {procurement_cost}",
-        f"Gross Result: {revenue - procurement_cost}",
+        f"Supplier Purchase Costs: {purchase_cost}",
+        f"Gross Result: {revenue - purchase_cost}",
     ]
     return pdf_report("Profit and Loss Report", rows, "skemtron-profit-loss.pdf")
 
