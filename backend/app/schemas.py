@@ -285,6 +285,37 @@ class SaleResponse(BaseModel):
     posted_at: datetime | None
 
 
+class PatientCreditSaleLineCreate(BaseModel):
+    medicine_id: uuid.UUID
+    quantity: int = Field(gt=0, le=1_000_000)
+    unit_price_minor: int = Field(ge=0, le=2_000_000_000)
+
+
+class PatientCreditSaleCreate(BaseModel):
+    patient_id: uuid.UUID
+    idempotency_key: str = Field(min_length=1, max_length=100)
+    lines: list[PatientCreditSaleLineCreate] = Field(min_length=1, max_length=500)
+
+
+class PatientCreditPaymentCreate(BaseModel):
+    patient_id: uuid.UUID
+    idempotency_key: str = Field(min_length=1, max_length=100)
+    amount_minor: int = Field(gt=0, le=2_000_000_000)
+    payment_date: date
+    payment_method: str = Field(pattern="^(cash|card|bank_transfer|other)$")
+    credit_transaction_id: uuid.UUID | None = None
+    allocate_fifo: bool = True
+    reference: str | None = Field(default=None, max_length=200)
+    notes: str | None = Field(default=None, max_length=2000)
+
+
+class PatientCreditAdjustmentCreate(BaseModel):
+    credit_transaction_id: uuid.UUID
+    direction: str = Field(pattern="^(increase|decrease)$")
+    amount_minor: int = Field(gt=0, le=2_000_000_000)
+    reason: str = Field(min_length=5, max_length=500)
+
+
 class AccountCreate(BaseModel):
     code: str = Field(min_length=1, max_length=50)
     name: str = Field(min_length=1, max_length=200)

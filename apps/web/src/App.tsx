@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import MedicineCatalog from "./MedicineCatalog";
 import PurchaseOrders from "./PurchaseOrders";
 import ClinicalTreatmentReference from "./ClinicalTreatmentReference";
+import PatientCreditManagement from "./PatientCreditManagement";
 import API from "./api";
 
 type Patient = {
@@ -82,13 +83,6 @@ type CashCloseRecord = {
   status: string;
 };
 
-type Account = {
-  id: string;
-  code: string;
-  name: string;
-  account_type: string;
-};
-
 type SyncOperation = {
   id: string;
   idempotency_key: string;
@@ -115,12 +109,11 @@ type SyncStatus = {
 type ModuleName =
   | "Dashboard"
   | "Patients"
+  | "Patient Credit Management"
   | "Suppliers"
   | "Purchase Orders"
   | "Medicines"
   | "Procurement"
-  | "POS"
-  | "Accounting"
   | "Reconciliation"
   | "Reports"
   | "SMS"
@@ -156,10 +149,11 @@ export default function App() {
   });
   const [message, setMessage] = useState("");
   const [patients, setPatients] = useState<Patient[]>([]);
-  const [sales, setSales] = useState<Array<{ total_minor: number; payment_method: string }>>([]);
   const [dashboardAnalytics, setDashboardAnalytics] = useState<DashboardAnalytics | null>(null);
   const [patientSearch, setPatientSearch] = useState("");
   const [patientSearchResults, setPatientSearchResults] = useState<Patient[]>([]);
+  const [patientSearchError, setPatientSearchError] = useState("");
+  const patientSearchRequestId = useRef(0);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [supplierSearch, setSupplierSearch] = useState("");
   const [supplierResults, setSupplierResults] = useState<Supplier[]>([]);
@@ -176,7 +170,6 @@ export default function App() {
     outstanding: "",
     payment_date: new Date().toISOString().slice(0, 10),
   });
-  const [accounts, setAccounts] = useState<Account[]>([]);
   const [patientForm, setPatientForm] = useState({
     full_name: "",
     phone: "",
@@ -200,24 +193,6 @@ export default function App() {
     description: "",
     quantity: "1",
     line_amount: "",
-  });
-  const [posForm, setPosForm] = useState({
-    patient_id: "",
-    receipt_number: "",
-    currency: "PKR",
-    payment_method: "cash",
-    amount_paid: "",
-    description: "",
-    quantity: "1",
-    line_amount: "",
-  });
-  const [journalForm, setJournalForm] = useState({
-    entry_number: "",
-    description: "",
-    entry_date: new Date().toISOString().slice(0, 10),
-    debit_account_id: "",
-    credit_account_id: "",
-    amount: "",
   });
   const [reconciliationForm, setReconciliationForm] = useState({
     session_date: new Date().toISOString().slice(0, 10),
@@ -378,10 +353,6 @@ export default function App() {
       if (patientResponse.ok) setPatients(await patientResponse.json());
       const supplierResponse = await fetch(`${API}/api/suppliers`);
       if (supplierResponse.ok) setSuppliers(await supplierResponse.json());
-      const accountResponse = await fetch(`${API}/api/accounts`);
-      if (accountResponse.ok) setAccounts(await accountResponse.json());
-      const salesResponse = await fetch(`${API}/api/sales`);
-      if (salesResponse.ok) setSales(await salesResponse.json());
       const paymentResponse = await fetch(`${API}/api/supplier-payments`);
       if (paymentResponse.ok) {
         const paymentData = await paymentResponse.json();
@@ -411,18 +382,25 @@ export default function App() {
 
   const findPatients = async (search: string) => {
     setPatientSearch(search);
+    const requestId = ++patientSearchRequestId.current;
     if (!search.trim()) {
       setPatientSearchResults([]);
+      setPatientSearchError("");
       return;
     }
+    setPatientSearchError("");
     try {
       const response = await fetch(
         `${API}/api/patients?search=${encodeURIComponent(search.trim())}`,
       );
-      if (response.ok) setPatientSearchResults(await response.json());
-      else setPatientSearchResults([]);
-    } catch {
-      setPatientSearchResults([]);
+      if (!response.ok) throw new Error(`Patient search failed (${response.status})`);
+      const results: Patient[] = await response.json();
+      if (requestId === patientSearchRequestId.current) setPatientSearchResults(results);
+    } catch (reason) {
+      if (requestId === patientSearchRequestId.current) {
+        setPatientSearchResults([]);
+        setPatientSearchError(reason instanceof Error ? reason.message : "Patient search is unavailable");
+      }
     }
   };
 
@@ -543,7 +521,7 @@ export default function App() {
       const response = await fetch(`${API}/api/auth/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(login),
+        body: JSON.stringify({ ...login, username: login.username.trim() }),
       });
       if (!response.ok) {
         setMessage(
@@ -577,7 +555,11 @@ export default function App() {
       const response = await fetch(`${API}/api/auth/register`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(registration),
+        body: JSON.stringify({
+          ...registration,
+          username: registration.username.trim(),
+          display_name: registration.display_name.trim(),
+        }),
       });
       const result = await response.json().catch(() => null);
       if (!response.ok) {
@@ -588,7 +570,10 @@ export default function App() {
         return;
       }
       setRegisterMode(false);
-      setLogin({ username: registration.username, password: registration.password });
+      setLogin({
+        username: registration.username.trim(),
+        password: registration.password,
+      });
       setMessage("Account created. Sign in to continue.");
     } catch {
       setMessage("Registration service is unavailable. Check your connection and try again.");
@@ -780,7 +765,7 @@ export default function App() {
     );
   }
 
-  const modules: ModuleName[] = ["Dashboard", "Patients", "Suppliers", "Purchase Orders", "Medicines", "Clinical Treatment Reference", "Procurement", "POS", "Accounting", "Reconciliation", "Reports", "SMS", "Sync", "Backup", "OCR"];
+  const modules: ModuleName[] = ["Dashboard", "Patients", "Patient Credit Management", "Suppliers", "Purchase Orders", "Medicines", "Clinical Treatment Reference", "Procurement", "Reconciliation", "Reports", "SMS", "Sync", "Backup", "OCR"];
   const outstandingSupplierPayments = supplierPayments.filter((payment) => payment.outstanding_minor > 0);
   const supplierPaymentRows = supplierPayments
     .filter((payment) => !selectedSupplierId || payment.supplier_id === selectedSupplierId)
@@ -819,12 +804,11 @@ export default function App() {
           const icons: Record<ModuleName, string> = {
             Dashboard: "◆",
             Patients: "♙",
+            "Patient Credit Management": "↗",
             Suppliers: "▦",
             "Purchase Orders": "▤",
             Medicines: "✚",
             Procurement: "▣",
-            POS: "＋",
-            Accounting: "Σ",
             Reconciliation: "≋",
             Reports: "▤",
             SMS: "✉",
@@ -867,7 +851,8 @@ export default function App() {
                       <span>{patient.phone || "No phone"} | {patient.primary_language}</span>
                     </button>
                   ))}
-                  {patientSearchResults.length === 0 && (
+                  {patientSearchError && <p className="empty" role="alert">{patientSearchError}</p>}
+                  {!patientSearchError && patientSearchResults.length === 0 && (
                     <p className="empty">No matching patient</p>
                   )}
                 </div>
@@ -966,7 +951,8 @@ export default function App() {
                         <span>Language: {patient.primary_language}</span>
                       </article>
                     ))}
-                    {patientSearchResults.length === 0 && <p className="empty">No matching patient</p>}
+                    {patientSearchError && <p className="empty" role="alert">{patientSearchError}</p>}
+                    {!patientSearchError && patientSearchResults.length === 0 && <p className="empty">No matching patient</p>}
                   </div>
                 )}
               </div>
@@ -1069,7 +1055,7 @@ export default function App() {
                 <label>Representative phone<input value={supplierForm.representative_phone} onChange={(e) => setSupplierForm({ ...supplierForm, representative_phone: e.target.value })} /></label>
                 <button>Register</button>
               </form>
-              <div className="data-card">
+              <div className="data-card supplier-directory">
                 <h3>Supplier directory</h3>
                 {suppliers.map((supplier) => (
                   <div className="data-row supplier-directory-row" key={supplier.id}>
@@ -1210,6 +1196,10 @@ export default function App() {
           <PurchaseOrders token={token} onUnauthorized={() => expireSession()} />
         )}
 
+        {active === "Patient Credit Management" && (
+          <PatientCreditManagement token={token} onUnauthorized={() => expireSession()} />
+        )}
+
         {active === "Clinical Treatment Reference" && (
           <ClinicalTreatmentReference token={token} onUnauthorized={() => expireSession()} />
         )}
@@ -1331,234 +1321,6 @@ export default function App() {
             </div>
             <button type="submit">Post invoice</button>
             <button type="button" onClick={() => window.print()}>Print procurement record</button>
-          </form>
-        )}
-
-        {active === "POS" && (
-          <form
-            className="card-form wide-form"
-            onSubmit={(event) => {
-              event.preventDefault();
-              const quantity = Number(posForm.quantity);
-              const lineAmountMinor = Math.round(Number(posForm.line_amount) * 100);
-              const amountPaidMinor = Math.round(Number(posForm.amount_paid) * 100);
-              postWorkflow("/api/sales", {
-                patient_id: posForm.payment_method === "credit" && posForm.patient_id ? posForm.patient_id : null,
-                receipt_number: posForm.receipt_number,
-                currency: posForm.currency,
-                payment_method: posForm.payment_method,
-                amount_paid_minor: amountPaidMinor,
-                lines: [{
-                  description: posForm.description,
-                  quantity,
-                  unit_price_minor: lineAmountMinor,
-                  tax_minor: 0,
-                }],
-              });
-            }}
-          >
-            <h3>Post POS sale</h3>
-            <div className="form-grid">
-              <label>
-                Receipt number
-                <input
-                  required
-                  value={posForm.receipt_number}
-                  onChange={(e) => setPosForm({ ...posForm, receipt_number: e.target.value })}
-                />
-              </label>
-              <label>
-                Currency
-                <select
-                  value={posForm.currency}
-                  onChange={(e) => setPosForm({ ...posForm, currency: e.target.value })}
-                >
-                  <option>PKR</option>
-                  <option>SAR</option>
-                  <option>USD</option>
-                  <option>EUR</option>
-                  <option>GBP</option>
-                </select>
-              </label>
-              <label>
-                Payment method
-                <select
-                  value={posForm.payment_method}
-                  onChange={(e) => setPosForm({ ...posForm, payment_method: e.target.value })}
-                >
-                  <option value="cash">Cash</option>
-                  <option value="card">Card</option>
-                  <option value="bank">Bank</option>
-                  <option value="credit">Credit</option>
-                </select>
-              </label>
-              {posForm.payment_method === "credit" && (
-                <label>
-                  Credit patient
-                  <select
-                    required
-                    value={posForm.patient_id}
-                    onChange={(e) => setPosForm({ ...posForm, patient_id: e.target.value })}
-                  >
-                    <option value="">Select registered patient</option>
-                    {patients.map((patient) => (
-                      <option key={patient.id} value={patient.id}>
-                        {patient.full_name} - {patient.code} - {patient.phone || "No phone"}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              )}
-              <label>
-                Amount paid
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  required
-                  value={posForm.amount_paid}
-                  onChange={(e) => setPosForm({ ...posForm, amount_paid: e.target.value })}
-                />
-              </label>
-              <label>
-                Item or service description
-                <input
-                  required
-                  value={posForm.description}
-                  onChange={(e) => setPosForm({ ...posForm, description: e.target.value })}
-                />
-              </label>
-              <label>
-                Quantity
-                <input
-                  type="number"
-                  min="1"
-                  required
-                  value={posForm.quantity}
-                  onChange={(e) => setPosForm({ ...posForm, quantity: e.target.value })}
-                />
-              </label>
-              <label>
-                Sale line total
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  required
-                  value={posForm.line_amount}
-                  onChange={(e) => setPosForm({ ...posForm, line_amount: e.target.value })}
-                />
-              </label>
-            </div>
-            <button type="submit">Post sale</button>
-            <button type="button" onClick={() => window.print()}>Print sale / credit record</button>
-          </form>
-        )}
-
-        {active === "Accounting" && (
-          <form
-            className="card-form wide-form"
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (!journalForm.debit_account_id || !journalForm.credit_account_id) {
-                setWorkflowMessage("Select both debit and credit accounts");
-                return;
-              }
-              if (journalForm.debit_account_id === journalForm.credit_account_id) {
-                setWorkflowMessage("Debit and credit accounts must be different");
-                return;
-              }
-              const amountMinor = Math.round(Number(journalForm.amount) * 100);
-              if (amountMinor <= 0) {
-                setWorkflowMessage("Enter an amount greater than zero");
-                return;
-              }
-              postWorkflow("/api/journal-entries", {
-                entry_number: journalForm.entry_number,
-                description: journalForm.description,
-                entry_date: journalForm.entry_date,
-                lines: [{
-                  account_id: journalForm.debit_account_id,
-                  debit_minor: amountMinor,
-                  credit_minor: 0,
-                }, {
-                  account_id: journalForm.credit_account_id,
-                  debit_minor: 0,
-                  credit_minor: amountMinor,
-                }],
-              });
-            }}
-          >
-            <h3>Post balanced journal</h3>
-            <div className="form-grid">
-              <label>
-                Entry number
-                <input
-                  required
-                  value={journalForm.entry_number}
-                  onChange={(e) => setJournalForm({ ...journalForm, entry_number: e.target.value })}
-                />
-              </label>
-              <label>
-                Entry date
-                <input
-                  type="date"
-                  required
-                  value={journalForm.entry_date}
-                  onChange={(e) => setJournalForm({ ...journalForm, entry_date: e.target.value })}
-                />
-              </label>
-              <label>
-                Description
-                <input
-                  required
-                  value={journalForm.description}
-                  onChange={(e) => setJournalForm({ ...journalForm, description: e.target.value })}
-                />
-              </label>
-              <label>
-                Debit account
-                <select
-                  required
-                  value={journalForm.debit_account_id}
-                  onChange={(e) => setJournalForm({ ...journalForm, debit_account_id: e.target.value })}
-                >
-                  <option value="">Select debit account</option>
-                  {accounts.map((account) => (
-                    <option key={account.id} value={account.id}>
-                      {account.code} - {account.name} ({account.account_type})
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                Credit account
-                <select
-                  required
-                  value={journalForm.credit_account_id}
-                  onChange={(e) => setJournalForm({ ...journalForm, credit_account_id: e.target.value })}
-                >
-                  <option value="">Select credit account</option>
-                  {accounts.map((account) => (
-                    <option key={account.id} value={account.id}>
-                      {account.code} - {account.name} ({account.account_type})
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                Amount
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  required
-                  value={journalForm.amount}
-                  onChange={(e) => setJournalForm({ ...journalForm, amount: e.target.value })}
-                />
-              </label>
-            </div>
-            <button type="submit">Post journal</button>
           </form>
         )}
 

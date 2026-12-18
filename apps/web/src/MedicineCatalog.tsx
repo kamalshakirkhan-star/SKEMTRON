@@ -106,6 +106,7 @@ async function extractRar(file: File): Promise<File[]> {
 
 export default function MedicineCatalog({ token, onUnauthorized }: Props) {
   const [medicines, setMedicines] = useState<Medicine[]>([]);
+  const [medicineCount, setMedicineCount] = useState(0);
   const [search, setSearch] = useState("");
   const [form, setForm] = useState<MedicineFields>(blankMedicine);
   const [editingId, setEditingId] = useState("");
@@ -124,11 +125,33 @@ export default function MedicineCatalog({ token, onUnauthorized }: Props) {
     ...(json ? { "Content-Type": "application/json" } : {}),
   });
 
+  const loadMedicineCount = async () => {
+    try {
+      const response = await fetch(`${API}/api/medicines/count`, { headers: authHeaders() });
+      if (response.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      if (!response.ok) throw new Error(await errorMessage(response));
+      const result: { count: number } = await response.json();
+      if (!Number.isSafeInteger(result.count) || result.count < 0) {
+        throw new Error("Medicine count service returned an invalid response");
+      }
+      setMedicineCount(result.count);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Unable to load medicine count");
+    }
+  };
+
   const loadMedicines = async (term = search) => {
     const requestId = ++searchRequestId.current;
+    if (!term.trim()) {
+      setMedicines([]);
+      return;
+    }
     try {
       const response = await fetch(
-        `${API}/api/medicines?search=${encodeURIComponent(term.trim())}&limit=500`,
+        `${API}/api/medicines?search=${encodeURIComponent(term.trim())}&limit=20`,
         { headers: authHeaders() },
       );
       if (requestId !== searchRequestId.current) return;
@@ -149,6 +172,10 @@ export default function MedicineCatalog({ token, onUnauthorized }: Props) {
     const timer = window.setTimeout(() => void loadMedicines(search), search ? 120 : 0);
     return () => window.clearTimeout(timer);
   }, [search, token]);
+
+  useEffect(() => {
+    void loadMedicineCount();
+  }, [token]);
 
   const resetForm = () => {
     setForm(blankMedicine);
@@ -180,7 +207,7 @@ export default function MedicineCatalog({ token, onUnauthorized }: Props) {
       const medicine: Medicine = await response.json();
       resetForm();
       setMessage(editingId ? `${medicine.brand_name} updated` : `${medicine.brand_name} added`);
-      await loadMedicines();
+      await Promise.all([loadMedicines(), loadMedicineCount()]);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Unable to save medicine");
     }
@@ -202,7 +229,7 @@ export default function MedicineCatalog({ token, onUnauthorized }: Props) {
       if (!response.ok) throw new Error(await errorMessage(response));
       if (editingId === medicine.id) resetForm();
       setMessage(`${medicine.brand_name} deleted`);
-      await loadMedicines();
+      await Promise.all([loadMedicines(), loadMedicineCount()]);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Unable to delete medicine");
     }
@@ -284,7 +311,7 @@ export default function MedicineCatalog({ token, onUnauthorized }: Props) {
       setFiles([]);
       if (fileInput.current) fileInput.current.value = "";
       setMessage("Medicine import finished");
-      await loadMedicines();
+      await Promise.all([loadMedicines(), loadMedicineCount()]);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Unable to import medicine records");
     } finally {
@@ -371,7 +398,7 @@ export default function MedicineCatalog({ token, onUnauthorized }: Props) {
                 {preview.failures.map((failure) => <li key={failure}>{failure}</li>)}
               </ul>
             )}
-            <div className="medicine-table-wrap">
+            <div className="medicine-table-wrap medicine-preview-table-wrap">
               <table className="medicine-table">
                 <thead>
                   <tr>
@@ -459,8 +486,12 @@ export default function MedicineCatalog({ token, onUnauthorized }: Props) {
           <div className="medicine-section-heading">
             <div>
               <h3>Medicine database</h3>
-              <p>{medicines.length} record{medicines.length === 1 ? "" : "s"} shown</p>
+              <p>Complete catalog retained and searchable throughout the application.</p>
             </div>
+          </div>
+          <div className="medicine-count-card">
+            <span>MEDICINE DATABASE</span>
+            <strong>{medicineCount.toLocaleString()} Medicines Available</strong>
           </div>
           <label className="medicine-directory-search">
             Search medicines
@@ -471,63 +502,48 @@ export default function MedicineCatalog({ token, onUnauthorized }: Props) {
               onChange={(event) => setSearch(event.target.value)}
             />
           </label>
-          <div className="medicine-table-wrap">
-            <table className="medicine-table">
-              <thead>
-                <tr>
-                  <th>Brand name</th>
-                  <th>Generic name</th>
-                  <th>Active ingredient</th>
-                  <th>Strength</th>
-                  <th>Dosage form</th>
-                  <th>Pack size</th>
-                  <th>Manufacturer</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {medicines.map((medicine) => (
-                  <tr key={medicine.id}>
-                    <td>{medicine.brand_name}</td>
-                    <td>{medicine.generic_name || "-"}</td>
-                    <td>{medicine.active_ingredient || "-"}</td>
-                    <td>{medicine.strength || "-"}</td>
-                    <td>{medicine.dosage_form || "-"}</td>
-                    <td>{medicine.pack_size || "-"}</td>
-                    <td>{medicine.manufacturer || "-"}</td>
-                    <td className="medicine-row-actions">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setForm({
-                            brand_name: medicine.brand_name,
-                            generic_name: medicine.generic_name,
-                            active_ingredient: medicine.active_ingredient,
-                            strength: medicine.strength,
-                            dosage_form: medicine.dosage_form,
-                            pack_size: medicine.pack_size,
-                            manufacturer: medicine.manufacturer,
-                          });
-                          setEditingId(medicine.id);
-                        }}
-                      >
-                        Edit
-                      </button>
-                      <button
-                        type="button"
-                        className="text-button danger-text"
-                        onClick={() => void deleteMedicine(medicine)}
-                      >
-                        Delete
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-                {medicines.length === 0 && (
-                  <tr><td colSpan={8} className="empty-row">No medicines found. Add one or import a file.</td></tr>
-                )}
-              </tbody>
-            </table>
+          <div className="medicine-search-results" role="listbox" aria-label="Medicine search results">
+            {medicines.map((medicine) => (
+              <article className="medicine-option" role="option" aria-selected="false" key={medicine.id}>
+                <span>
+                  <strong>{medicine.brand_name}</strong>
+                  <small>
+                    {[medicine.generic_name, medicine.active_ingredient, medicine.strength, medicine.dosage_form, medicine.pack_size]
+                      .filter(Boolean)
+                      .join(" · ") || "No additional details"}
+                  </small>
+                </span>
+                <div className="medicine-row-actions">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setForm({
+                        brand_name: medicine.brand_name,
+                        generic_name: medicine.generic_name,
+                        active_ingredient: medicine.active_ingredient,
+                        strength: medicine.strength,
+                        dosage_form: medicine.dosage_form,
+                        pack_size: medicine.pack_size,
+                        manufacturer: medicine.manufacturer,
+                      });
+                      setEditingId(medicine.id);
+                    }}
+                  >
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    className="text-button danger-text"
+                    onClick={() => void deleteMedicine(medicine)}
+                  >
+                    Delete
+                  </button>
+                </div>
+              </article>
+            ))}
+            {search.trim() && medicines.length === 0 && (
+              <p className="medicine-search-empty">No medicines match this search.</p>
+            )}
           </div>
         </section>
       </section>

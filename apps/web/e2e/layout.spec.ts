@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test("dashboard, suppliers, and reconciliation fit common window widths", async ({ page }) => {
+test("key modules fit desktop and responsive window widths", async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem("skemtron_token", "layout-test-token"));
   await page.route("**/api/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
@@ -8,6 +8,28 @@ test("dashboard, suppliers, and reconciliation fit common window widths", async 
     if (path.endsWith("/health")) payload = { status: "ok" };
     if (path.endsWith("/supplier-payments")) {
       payload = { totals: { paid_minor: 0, outstanding_minor: 0 }, suppliers: [] };
+    }
+    if (path === "/api/patients") {
+      payload = Array.from({ length: 8 }, (_, index) => ({
+        id: `patient-${index}`,
+        code: `PT${index}`,
+        full_name: `Patient ${index}`,
+        phone: `05550000${index}`,
+        primary_language: "English",
+        marketing_consent: false,
+      }));
+    }
+    if (path === "/api/suppliers") {
+      payload = Array.from({ length: 6 }, (_, index) => ({
+        id: `supplier-${index}`,
+        code: `SUP${index}`,
+        name: `Supplier ${index}`,
+        phone: `05550000${index}`,
+        phone_secondary: null,
+        vat_number: null,
+        representative_name: null,
+        representative_phone: null,
+      }));
     }
     if (path.endsWith("/analytics/dashboard")) {
       payload = {
@@ -48,13 +70,19 @@ test("dashboard, suppliers, and reconciliation fit common window widths", async 
 
   await page.goto("/");
   await expect(page.locator(".topbar h2")).toHaveText("Management overview");
+  const patientSearch = page.getByPlaceholder("Search by mobile number, series code, or full name");
+  await patientSearch.fill("P");
+  await expect(page.locator(".dashboard-finder .finder-results button").first()).toBeVisible();
+  await patientSearch.fill("");
 
-  for (const width of [1440, 800, 390]) {
-    await page.setViewportSize({ width, height: 900 });
+  for (const width of [1366, 800, 390]) {
+    await page.setViewportSize({ width, height: width === 1366 ? 768 : 900 });
     for (const [module, heading] of [
       ["Dashboard", "Management overview"],
+      ["Patients", "Patients"],
       ["Suppliers", "Suppliers"],
       ["Reconciliation", "Reconciliation"],
+      ["Reports", "Reports"],
     ]) {
       await page.getByRole("button", { name: module, exact: true }).click();
       await expect(page.locator(".topbar h2")).toHaveText(heading);
@@ -62,6 +90,12 @@ test("dashboard, suppliers, and reconciliation fit common window widths", async 
         .locator(".content")
         .evaluate((element) => element.scrollWidth > element.clientWidth + 1);
       expect(contentOverflows, `${module} overflows at ${width}px`).toBe(false);
+      if (width === 1366) {
+        const verticalOverflow = await page
+          .locator(".content")
+          .evaluate((element) => element.scrollHeight - element.clientHeight);
+        expect(verticalOverflow, `${module} requires unnecessary page scrolling`).toBeLessThanOrEqual(20);
+      }
     }
   }
 });

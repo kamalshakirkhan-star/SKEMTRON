@@ -268,6 +268,120 @@ class SaleLine(Base):
     line_total_minor: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
+class PatientCreditTransaction(Base):
+    __tablename__ = "patient_credit_transactions"
+    __table_args__ = (
+        Index("ix_patient_credit_transactions_patient_date", "patient_id", "created_at"),
+        Index("ix_patient_credit_transactions_outstanding", "patient_id", "outstanding_minor"),
+        UniqueConstraint("idempotency_key"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(uuid_type(), primary_key=True, default=uuid.uuid4)
+    transaction_number: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(100), nullable=False)
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    patient_id: Mapped[uuid.UUID] = mapped_column(
+        uuid_type(), ForeignKey("patients.id", ondelete="RESTRICT"), nullable=False
+    )
+    sale_id: Mapped[uuid.UUID] = mapped_column(
+        uuid_type(), ForeignKey("sales.id", ondelete="RESTRICT"), unique=True, nullable=False
+    )
+    total_minor: Mapped[int] = mapped_column(Integer, nullable=False)
+    outstanding_minor: Mapped[int] = mapped_column(Integer, nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), default="SAR", nullable=False)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(uuid_type(), ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class PatientCreditItem(Base):
+    __tablename__ = "patient_credit_items"
+    __table_args__ = (Index("ix_patient_credit_items_medicine", "medicine_id"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(uuid_type(), primary_key=True, default=uuid.uuid4)
+    credit_transaction_id: Mapped[uuid.UUID] = mapped_column(
+        uuid_type(), ForeignKey("patient_credit_transactions.id", ondelete="RESTRICT"), nullable=False
+    )
+    sale_line_id: Mapped[uuid.UUID] = mapped_column(
+        uuid_type(), ForeignKey("sale_lines.id", ondelete="RESTRICT"), unique=True, nullable=False
+    )
+    medicine_id: Mapped[uuid.UUID | None] = mapped_column(
+        uuid_type(), ForeignKey("medicines.id", ondelete="SET NULL")
+    )
+    description: Mapped[str] = mapped_column(String(500), nullable=False)
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    unit_price_minor: Mapped[int] = mapped_column(Integer, nullable=False)
+    line_total_minor: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class PatientCreditPayment(Base):
+    __tablename__ = "patient_credit_payments"
+    __table_args__ = (
+        Index("ix_patient_credit_payments_patient_date", "patient_id", "payment_date"),
+        UniqueConstraint("idempotency_key"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(uuid_type(), primary_key=True, default=uuid.uuid4)
+    payment_number: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(100), nullable=False)
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    patient_id: Mapped[uuid.UUID] = mapped_column(
+        uuid_type(), ForeignKey("patients.id", ondelete="RESTRICT"), nullable=False
+    )
+    amount_minor: Mapped[int] = mapped_column(Integer, nullable=False)
+    outstanding_after_minor: Mapped[int] = mapped_column(Integer, nullable=False)
+    payment_date: Mapped[date] = mapped_column(Date, nullable=False)
+    payment_method: Mapped[str] = mapped_column(String(30), nullable=False)
+    reference: Mapped[str | None] = mapped_column(String(200))
+    notes: Mapped[str | None] = mapped_column(Text)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(uuid_type(), ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class PatientCreditAllocation(Base):
+    __tablename__ = "patient_credit_allocations"
+    __table_args__ = (
+        UniqueConstraint("payment_id", "credit_transaction_id"),
+        Index("ix_patient_credit_allocations_transaction", "credit_transaction_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(uuid_type(), primary_key=True, default=uuid.uuid4)
+    payment_id: Mapped[uuid.UUID] = mapped_column(
+        uuid_type(), ForeignKey("patient_credit_payments.id", ondelete="RESTRICT"), nullable=False
+    )
+    credit_transaction_id: Mapped[uuid.UUID] = mapped_column(
+        uuid_type(), ForeignKey("patient_credit_transactions.id", ondelete="RESTRICT"), nullable=False
+    )
+    amount_minor: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class PatientCreditLedgerEntry(Base):
+    __tablename__ = "patient_credit_ledger_entries"
+    __table_args__ = (
+        Index("ix_patient_credit_ledger_patient_date", "patient_id", "created_at"),
+        Index("ix_patient_credit_ledger_type_date", "entry_type", "created_at"),
+        UniqueConstraint("entry_number"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(uuid_type(), primary_key=True, default=uuid.uuid4)
+    entry_number: Mapped[str] = mapped_column(String(100), nullable=False)
+    patient_id: Mapped[uuid.UUID] = mapped_column(
+        uuid_type(), ForeignKey("patients.id", ondelete="RESTRICT"), nullable=False
+    )
+    credit_transaction_id: Mapped[uuid.UUID | None] = mapped_column(
+        uuid_type(), ForeignKey("patient_credit_transactions.id", ondelete="RESTRICT")
+    )
+    payment_id: Mapped[uuid.UUID | None] = mapped_column(
+        uuid_type(), ForeignKey("patient_credit_payments.id", ondelete="RESTRICT")
+    )
+    entry_type: Mapped[str] = mapped_column(String(30), nullable=False)
+    description: Mapped[str] = mapped_column(String(500), nullable=False)
+    debit_minor: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    credit_minor: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    payment_method: Mapped[str | None] = mapped_column(String(30))
+    created_by: Mapped[uuid.UUID | None] = mapped_column(uuid_type(), ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+
 class Account(Base, TimestampMixin):
     __tablename__ = "accounts"
 

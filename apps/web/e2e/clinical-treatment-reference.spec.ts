@@ -59,6 +59,8 @@ test("clinical reference focuses diagnosis search and displays source-cited veri
   await page.getByRole("button", { name: "Clinical Treatment Reference" }).click();
   const diagnosis = page.getByLabel("Diagnosis");
   await expect(diagnosis).toBeFocused();
+  await diagnosis.fill("F");
+  await expect(page.getByRole("button", { name: "Fixture condition", exact: true })).toBeVisible();
   await diagnosis.fill("Fixture condition");
   await diagnosis.press("Enter");
 

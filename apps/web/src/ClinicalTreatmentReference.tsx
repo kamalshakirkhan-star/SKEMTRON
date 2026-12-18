@@ -206,7 +206,7 @@ export default function ClinicalTreatmentReference({
   }, [books]);
 
   useEffect(() => {
-    if (query.trim().length < 2) {
+    if (!query.trim()) {
       setSuggestions([]);
       return;
     }
@@ -229,9 +229,9 @@ export default function ClinicalTreatmentReference({
   async function performSearch(term: string) {
     setError("");
     setMessage("");
-    if (term.trim().length < 2) {
+    if (!term.trim()) {
       setResults([]);
-      setError("Enter at least two characters to search.");
+      setError("Enter a diagnosis, synonym, or abbreviation to search.");
       return;
     }
     try {

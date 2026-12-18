@@ -27,6 +27,12 @@ def test_register_and_login():
     assert login.status_code == 200
     assert login.json()["access_token"]
 
+    case_insensitive_login = client.post(
+        "/api/auth/login",
+        json={"username": username.upper(), "password": "A-secure-test-password"},
+    )
+    assert case_insensitive_login.status_code == 200
+
     engine.dispose()
     restarted_login = client.post(
         "/api/auth/login",

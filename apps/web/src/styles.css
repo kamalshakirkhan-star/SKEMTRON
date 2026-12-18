@@ -2045,3 +2045,1185 @@ input, select, button {
     margin-left: 0;
   }
 }
+
+.app {
+  height: 100dvh;
+  min-height: 0;
+  grid-template-columns: clamp(190px, 16vw, 220px) minmax(0, 1fr);
+}
+
+.app aside {
+  min-height: 0;
+  overflow: hidden;
+  gap: 16px;
+  padding: 18px 12px;
+}
+
+.app nav {
+  min-height: 0;
+  overflow-y: auto;
+  align-content: start;
+  scrollbar-width: thin;
+}
+
+.app nav button,
+.logout {
+  min-height: 36px;
+  padding: 8px 10px;
+  font-size: 13px;
+}
+
+.content {
+  height: 100dvh;
+  min-height: 0;
+  padding: 16px 20px 24px;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.topbar {
+  position: sticky;
+  top: -16px;
+  z-index: 8;
+  min-height: 58px;
+  margin: -16px -20px 16px;
+  padding: 12px 20px;
+  background: #edf7f5;
+}
+
+.topbar h2 {
+  font-size: clamp(24px, 2.2vw, 32px);
+}
+
+.cards,
+.action-grid,
+.module-grid {
+  gap: 14px;
+}
+
+.cards article,
+.card-form,
+.data-card {
+  padding: 18px;
+}
+
+.patient-credit-module {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.credit-summary-cards {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.credit-summary-cards article {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid #d6e3dc;
+  border-radius: 12px;
+  background: #fff;
+}
+
+.credit-summary-cards span {
+  color: #668076;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: .035em;
+  text-transform: uppercase;
+}
+
+.credit-summary-cards strong {
+  overflow: hidden;
+  color: #1d5a43;
+  font-size: clamp(17px, 1.5vw, 23px);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.credit-tabs {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 4px;
+  border: 1px solid #d6e3dc;
+  border-radius: 11px;
+  background: #fff;
+}
+
+.credit-tabs button,
+.credit-secondary-button,
+.credit-form-actions button,
+.credit-payment-form button {
+  min-height: 36px;
+  padding: 8px 12px;
+  border: 1px solid #cadad2;
+  border-radius: 8px;
+  color: #1d5a43;
+  background: #fff;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 750;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.credit-tabs button.active,
+.credit-form-actions button:first-child,
+.credit-payment-form button[type="submit"] {
+  border-color: #1d5a43;
+  color: #fff;
+  background: #1d5a43;
+}
+
+.credit-panel {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid #d6e3dc;
+  border-radius: 14px;
+  background: #fff;
+}
+
+.credit-section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.credit-section-heading h3,
+.credit-section-heading h4 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.credit-section-heading p {
+  margin: 4px 0 0;
+  color: #668076;
+  font-size: 12px;
+}
+
+.credit-section-heading > strong {
+  color: #1d5a43;
+  font-size: 13px;
+}
+
+.credit-sale-grid {
+  display: grid;
+  grid-template-columns: minmax(200px, 1.5fr) minmax(220px, 2fr) minmax(86px, .55fr) minmax(140px, .9fr) auto;
+  align-items: end;
+  gap: 10px;
+}
+
+.credit-sale-grid label,
+.credit-patient-search label,
+.credit-filter-row label,
+.credit-payment-form label {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  color: #244b3a;
+  font-size: 12px;
+  font-weight: 750;
+}
+
+.credit-sale-grid input,
+.credit-patient-search input,
+.credit-filter-row input,
+.credit-filter-row select,
+.credit-payment-form input,
+.credit-payment-form select,
+.credit-payment-form textarea {
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  padding: 7px 9px;
+  border: 1px solid #cadad2;
+  border-radius: 8px;
+  background: #fff;
+  color: #153c3a;
+  font: inherit;
+  font-size: 13px;
+}
+
+.credit-payment-form textarea {
+  resize: vertical;
+}
+
+.credit-sale-grid > button {
+  min-height: 36px;
+  white-space: nowrap;
+}
+
+.credit-sale-patient {
+  min-width: 0;
+}
+
+.credit-sale-product {
+  position: relative;
+  min-width: 0;
+}
+
+.credit-sale-product .credit-suggestions {
+  max-height: min(240px, 40vh);
+}
+
+.credit-inline-patient-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(120px, .7fr) auto;
+  align-items: end;
+  gap: 7px;
+  margin-top: 6px;
+  padding: 8px;
+  border: 1px solid #d6e3dc;
+  border-radius: 9px;
+  background: #f7fbf9;
+}
+
+.credit-inline-patient-form label {
+  display: grid;
+  gap: 4px;
+  color: #244b3a;
+  font-size: 11px;
+  font-weight: 750;
+}
+
+.credit-inline-patient-form input {
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  padding: 6px 8px;
+  border: 1px solid #cadad2;
+  border-radius: 7px;
+  font: inherit;
+}
+
+.credit-patient-search {
+  position: relative;
+}
+
+.credit-suggestions {
+  position: absolute;
+  z-index: 12;
+  top: calc(100% + 3px);
+  right: 0;
+  left: 0;
+  display: grid;
+  max-height: 220px;
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid #cadad2;
+  border-radius: 9px;
+  background: #fff;
+  box-shadow: 0 12px 24px rgba(18, 55, 42, .15);
+}
+
+.credit-suggestions button {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  padding: 8px 9px;
+  border: 0;
+  border-bottom: 1px solid #edf2ef;
+  color: #153c3a;
+  background: #fff;
+  text-align: left;
+  cursor: pointer;
+}
+
+.credit-suggestions button:hover {
+  background: #edf7f2;
+}
+
+.credit-suggestions span,
+.credit-suggestions small {
+  overflow: hidden;
+  color: #668076;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.credit-selected-patient,
+.credit-patient-detail,
+.credit-balance-strip,
+.credit-form-actions,
+.credit-pagination {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px 14px;
+}
+
+.credit-selected-patient {
+  margin-top: 6px;
+  color: #315a47;
+  font-size: 12px;
+}
+
+.credit-patient-detail {
+  justify-content: flex-start;
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: #f2f8f5;
+}
+
+.credit-patient-detail span {
+  display: grid;
+  gap: 2px;
+  min-width: 115px;
+}
+
+.credit-patient-detail small {
+  color: #668076;
+  font-size: 10px;
+  text-transform: uppercase;
+}
+
+.credit-patient-detail strong {
+  font-size: 12px;
+}
+
+.credit-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow: auto;
+  border: 1px solid #e0e9e4;
+  border-radius: 9px;
+  scrollbar-width: thin;
+}
+
+.credit-table {
+  width: 100%;
+  min-width: 850px;
+  border-collapse: collapse;
+  table-layout: auto;
+  color: #25473a;
+  font-size: 12px;
+}
+
+.credit-table th,
+.credit-table td {
+  padding: 8px 9px;
+  border-bottom: 1px solid #e8efeb;
+  text-align: left;
+  vertical-align: middle;
+}
+
+.credit-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  color: #315a47;
+  background: #edf4f0;
+  font-size: 10px;
+  letter-spacing: .035em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.credit-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.credit-table td small {
+  display: block;
+  margin-top: 3px;
+  color: #668076;
+  font-size: 10px;
+}
+
+.credit-table tfoot th {
+  color: #1d5a43;
+  background: #f2f8f5;
+}
+
+.credit-sale-table {
+  min-width: 620px;
+}
+
+.credit-table .credit-products-cell {
+  min-width: 180px;
+  max-width: 280px;
+  overflow-wrap: anywhere;
+}
+
+.credit-status {
+  display: inline-block;
+  padding: 4px 7px;
+  border-radius: 999px;
+  color: #6a5100;
+  background: #fff3cc;
+  font-size: 10px;
+  font-weight: 800;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.credit-status.partially_paid {
+  color: #745300;
+  background: #ffefd0;
+}
+
+.credit-status.paid {
+  color: #176f48;
+  background: #e4f5eb;
+}
+
+.credit-status.unpaid {
+  color: #9c342d;
+  background: #fff0ed;
+}
+
+.credit-link-button {
+  padding: 3px 4px;
+  border: 0;
+  color: #1d6b4c;
+  background: transparent;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 750;
+  cursor: pointer;
+}
+
+.credit-link-button.danger {
+  color: #a33b2d;
+}
+
+.credit-empty,
+.medicine-search-empty {
+  padding: 14px !important;
+  color: #668076;
+  text-align: center !important;
+}
+
+.credit-filter-row {
+  display: grid;
+  grid-template-columns: minmax(190px, 2fr) repeat(4, minmax(120px, 1fr)) auto;
+  align-items: end;
+  gap: 8px;
+}
+
+.credit-pagination {
+  justify-content: flex-end;
+  color: #668076;
+  font-size: 12px;
+}
+
+.credit-detail-panel {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid #d6e3dc;
+  border-radius: 10px;
+  background: #fbfdfc;
+}
+
+.credit-detail-lines {
+  display: grid;
+}
+
+.credit-detail-lines > div,
+.credit-detail-total {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 12px;
+  padding: 7px 4px;
+  border-bottom: 1px solid #e8efeb;
+  font-size: 12px;
+}
+
+.credit-detail-total {
+  border: 0;
+  color: #1d5a43;
+  font-weight: 800;
+}
+
+.credit-payment-history {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding-top: 6px;
+  border-top: 1px solid #e8efeb;
+  font-size: 12px;
+}
+
+.credit-payment-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) minmax(260px, .85fr);
+  align-items: start;
+  gap: 14px;
+}
+
+.credit-payment-left,
+.credit-patient-balance {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.credit-balance-strip {
+  padding: 9px 10px;
+  border-radius: 9px;
+  background: #f2f8f5;
+  font-size: 11px;
+}
+
+.credit-balance-strip span {
+  display: grid;
+  gap: 3px;
+}
+
+.credit-balance-strip strong {
+  color: #1d5a43;
+  font-size: 13px;
+}
+
+.credit-history-wrap {
+  max-height: 260px;
+}
+
+.credit-payment-form {
+  display: grid;
+  gap: 8px;
+  padding: 13px;
+  border: 1px solid #d6e3dc;
+  border-radius: 10px;
+  background: #fbfdfc;
+}
+
+.credit-payment-form h4 {
+  margin: 0;
+}
+
+.credit-payment-form button:disabled,
+.credit-form-actions button:disabled,
+.credit-secondary-button:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+
+.credit-message {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.credit-message.error {
+  color: #8d342b;
+  background: #fff3f1;
+}
+
+.credit-message.success {
+  color: #176f48;
+  background: #edf7f2;
+}
+
+.credit-print {
+  display: none;
+}
+
+.medicine-catalog-module {
+  gap: 12px;
+}
+
+.medicine-catalog-module .data-card,
+.medicine-catalog-module .card-form {
+  padding: 14px;
+}
+
+.medicine-catalog-layout {
+  grid-template-columns: minmax(0, 1.8fr) minmax(275px, .8fr);
+  align-items: stretch;
+  gap: 12px;
+}
+
+.medicine-editor {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-content: start;
+  gap: 8px 10px;
+}
+
+.medicine-editor h3,
+.medicine-editor-actions {
+  grid-column: 1 / -1;
+}
+
+.medicine-editor label {
+  gap: 4px;
+  font-size: 11px;
+}
+
+.medicine-catalog-module .medicine-editor input {
+  min-height: 36px;
+  padding: 7px 9px;
+}
+
+.medicine-count-card {
+  display: grid;
+  gap: 5px;
+  margin-bottom: 10px;
+  padding: 14px;
+  border: 1px solid #d1e5d8;
+  border-radius: 10px;
+  color: #1d5a43;
+  background: #f2f8f5;
+}
+
+.medicine-count-card span {
+  font-size: 10px;
+  font-weight: 850;
+  letter-spacing: .08em;
+}
+
+.medicine-count-card strong {
+  font-size: 18px;
+}
+
+.medicine-directory .medicine-search-results {
+  position: static;
+  max-height: 150px;
+  overflow-y: auto;
+  border-color: #e0e9e4;
+  border-radius: 8px;
+  box-shadow: none;
+}
+
+.medicine-directory .medicine-option {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  padding: 7px 9px;
+}
+
+.medicine-directory .medicine-option > span {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.medicine-directory .medicine-option small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.medicine-preview-table-wrap {
+  max-height: 230px;
+}
+
+.medicine-catalog-module .medicine-dropzone {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 12px;
+}
+
+.medicine-dropzone > span {
+  grid-column: 1 / -1;
+}
+
+.medicine-catalog-module .medicine-upload-actions {
+  grid-column: 1 / -1;
+}
+
+.medicine-catalog-module .medicine-section-heading {
+  margin-bottom: 10px;
+}
+
+.medicine-catalog-module .medicine-section-heading p {
+  font-size: 12px;
+}
+
+@media (min-width: 761px) {
+  .app aside {
+    gap: 10px;
+    padding: 12px 10px;
+  }
+
+  .app nav {
+    gap: 2px;
+  }
+
+  .app nav button,
+  .logout {
+    min-height: 32px;
+    padding: 6px 9px;
+    font-size: 12px;
+  }
+
+  .content {
+    padding: 12px 16px 18px;
+  }
+
+  .topbar {
+    top: -12px;
+    min-height: 46px;
+    margin: -12px -16px 10px;
+    padding: 8px 16px;
+  }
+
+  .topbar h2 {
+    font-size: clamp(22px, 1.8vw, 28px);
+  }
+
+  .cards,
+  .action-grid,
+  .module-grid {
+    gap: 10px;
+  }
+
+  .cards article,
+  .card-form,
+  .data-card {
+    padding: 12px;
+  }
+
+  .cards article {
+    gap: 6px;
+  }
+
+  .cards article strong {
+    font-size: 24px;
+  }
+
+  .card-form {
+    gap: 9px;
+  }
+
+  .content .card-form input,
+  .content .card-form select,
+  .content .card-form textarea,
+  .content .patient-finder input {
+    min-height: 36px;
+    padding: 7px 9px;
+    font-size: 13px;
+  }
+
+  .content .card-form button,
+  .content .secondary-button {
+    min-height: 34px;
+    padding: 7px 11px;
+    font-size: 13px;
+  }
+
+  .content h3 {
+    margin-top: 0;
+    margin-bottom: 4px;
+    font-size: 16px;
+  }
+
+  .content .form-grid {
+    gap: 9px 10px;
+  }
+
+  .content .data-row {
+    gap: 8px;
+    padding: 8px 0;
+    font-size: 12px;
+  }
+
+  .analytics-card {
+    display: block;
+    padding: 11px;
+  }
+
+  .analytics-card h3 {
+    margin-bottom: 8px;
+    font-size: 14px;
+  }
+
+  .language-bars {
+    gap: 6px;
+  }
+
+  .language-bars > div {
+    gap: 5px;
+  }
+
+  .pie-chart {
+    width: 82px;
+    height: 82px;
+    margin: 4px auto 8px;
+  }
+
+  .monthly-chart {
+    gap: 2px;
+    min-height: 116px;
+    padding: 5px 0;
+  }
+
+  .month-bars {
+    height: 84px;
+  }
+
+  .month-bars span {
+    max-width: 6px;
+  }
+
+  .dashboard-finder {
+    gap: 6px;
+    margin-bottom: 9px;
+    padding: 10px;
+  }
+
+  .outstanding-summary {
+    gap: 4px;
+    padding: 10px;
+  }
+
+  .outstanding-summary strong {
+    font-size: 20px;
+  }
+
+  .supplier-finder {
+    padding: 12px;
+  }
+
+  .supplier-section .card-form,
+  .supplier-section .data-card {
+    padding: 10px;
+  }
+
+  .supplier-register-form,
+  .supplier-payment-form {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 5px 8px;
+  }
+
+  .supplier-register-form h3,
+  .supplier-register-form button,
+  .supplier-payment-form h3,
+  .supplier-payment-form button,
+  .supplier-payment-form label:first-of-type {
+    grid-column: 1 / -1;
+  }
+
+  .supplier-section .card-form input,
+  .supplier-section .card-form select {
+    min-height: 31px;
+    padding: 5px 7px;
+    font-size: 12px;
+  }
+
+  .supplier-section .card-form label {
+    gap: 3px;
+    font-size: 11px;
+  }
+
+  .supplier-section {
+    gap: 8px;
+  }
+
+  .supplier-directory {
+    max-height: min(220px, calc(100dvh - 480px));
+    overflow-y: auto;
+  }
+
+  .supplier-directory .data-row {
+    padding: 6px 0;
+  }
+
+  .supplier-payment-history {
+    max-height: 170px;
+    overflow-y: auto;
+  }
+
+  .supplier-payment-history .supplier-payment-list {
+    max-height: 100px;
+    overflow-y: auto;
+  }
+
+  .supplier-payment-history .payment-totals {
+    gap: 10px;
+    padding: 6px 0;
+  }
+
+  .supplier-payment-row {
+    gap: 6px 8px;
+    padding: 7px;
+  }
+
+  .patient-section {
+    gap: 10px;
+    grid-template-columns: minmax(240px, 280px) minmax(0, 1fr);
+  }
+
+  .patient-left-column {
+    gap: 10px;
+  }
+
+  .patient-finder,
+  .patient-registration,
+  .patient-directory {
+    padding: 11px;
+  }
+
+  .patient-directory-head {
+    margin: 8px -11px 0;
+    padding: 7px 11px;
+  }
+
+  .patient-directory-row {
+    min-height: 38px;
+    gap: 6px;
+    font-size: 11px;
+  }
+
+  .report-toolbar {
+    margin-bottom: 9px;
+  }
+
+  .report-toolbar p {
+    margin: 4px 0;
+    font-size: 12px;
+  }
+
+  .report-grid {
+    gap: 9px;
+  }
+
+  .report-card {
+    min-height: 125px;
+    gap: 6px;
+    padding: 11px;
+  }
+
+  .report-card h4 {
+    font-size: 14px;
+  }
+
+  .report-card p {
+    margin: 0;
+    font-size: 11px;
+  }
+
+  .report-actions a {
+    padding: 6px;
+    font-size: 12px;
+  }
+
+  .cash-session-history {
+    margin-top: 8px;
+    padding: 10px;
+  }
+
+  .reconciliation-totals {
+    margin-top: 8px;
+  }
+
+  .reconciliation-totals article {
+    padding: 9px;
+  }
+
+  .medicine-catalog-layout {
+    gap: 9px;
+  }
+
+  .medicine-catalog-module .data-card,
+  .medicine-catalog-module .card-form {
+    padding: 11px;
+  }
+
+  .medicine-count-card {
+    margin-bottom: 7px;
+    padding: 10px 12px;
+  }
+
+  .patient-credit-module {
+    gap: 8px;
+  }
+
+  .credit-summary-cards {
+    gap: 7px;
+  }
+
+  .credit-summary-cards article {
+    padding: 8px 11px;
+  }
+
+  .credit-panel {
+    gap: 9px;
+    padding: 12px;
+  }
+
+  .credit-patient-detail {
+    padding: 7px 9px;
+  }
+}
+
+@media (min-width: 1201px) {
+  .cards {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .report-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .analytics-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 9px;
+    margin-top: 9px;
+  }
+}
+
+@media (max-width: 1100px) {
+  .credit-summary-cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .credit-sale-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .credit-sale-patient,
+  .credit-sale-product {
+    grid-column: 1 / -1;
+  }
+
+  .credit-inline-patient-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .credit-filter-row {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 900px) {
+  .medicine-catalog-layout,
+  .credit-payment-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .medicine-editor {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 760px) {
+  .app {
+    grid-template-columns: minmax(0, 1fr);
+    height: auto;
+    min-height: 100dvh;
+    overflow: visible;
+  }
+
+  .app aside {
+    overflow: visible;
+  }
+
+  .app nav {
+    overflow: visible;
+  }
+
+  .content {
+    height: auto;
+    min-height: 70vh;
+    overflow: visible;
+    padding: 16px;
+  }
+
+  .topbar {
+    top: 0;
+    margin: -16px -16px 14px;
+    padding: 10px 16px;
+  }
+
+  .credit-filter-row,
+  .credit-sale-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .credit-sale-patient,
+  .credit-sale-product {
+    grid-column: auto;
+  }
+
+  .credit-section-heading {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .credit-detail-lines > div,
+  .credit-detail-total {
+    grid-template-columns: 1fr auto;
+  }
+
+  .credit-detail-lines > div strong,
+  .credit-detail-total strong {
+    grid-column: 2;
+  }
+
+  .medicine-editor {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .medicine-editor h3,
+  .medicine-editor-actions {
+    grid-column: auto;
+  }
+
+  .medicine-catalog-module .medicine-dropzone {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .medicine-dropzone > span,
+  .medicine-catalog-module .medicine-upload-actions {
+    grid-column: auto;
+  }
+}
+
+@media print {
+  body * {
+    visibility: hidden !important;
+  }
+
+  .credit-print[data-printing="sale"],
+  .credit-print[data-printing="sale"] *,
+  .credit-print[data-printing="payment"],
+  .credit-print[data-printing="payment"] *,
+  .credit-print[data-printing="ledger"],
+  .credit-print[data-printing="ledger"] * {
+    visibility: visible !important;
+  }
+
+  .credit-print[data-printing="sale"],
+  .credit-print[data-printing="payment"],
+  .credit-print[data-printing="ledger"] {
+    position: absolute;
+    inset: 0;
+    display: block;
+    padding: 20px;
+    color: #111;
+    background: #fff;
+    font: 12pt Arial, sans-serif;
+  }
+
+  .credit-print article {
+    max-width: 800px;
+    margin: auto;
+  }
+
+  .credit-print table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+
+  .credit-print th,
+  .credit-print td {
+    padding: 7px;
+    border: 1px solid #777;
+    text-align: left;
+  }
+}

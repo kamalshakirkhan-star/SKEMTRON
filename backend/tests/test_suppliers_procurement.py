@@ -107,6 +107,9 @@ def test_supplier_profile_code_search_and_exact_match():
         "300123456700003",
         "966503003003",
         "503003",
+        "Sama 503003",
+        "S",
+        "5",
     ):
         result = client.get("/api/suppliers", params={"search": term})
         assert result.status_code == 200

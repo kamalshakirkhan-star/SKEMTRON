@@ -110,7 +110,7 @@ test("purchase orders support keyboard entry, quantity editing, merging, and sav
   const search = page.getByRole("combobox", { name: "Find medicine" });
   const packs = page.getByRole("spinbutton", { name: "Number of Packs" });
 
-  await search.fill("Amox");
+  await search.fill("A");
   await expect(page.locator(".medicine-option")).toHaveCount(2);
   await search.press("Enter");
   await expect(packs).toBeFocused();
@@ -173,6 +173,7 @@ test("medicine database previews imports before confirmation and reports results
     if (url.pathname.endsWith("/supplier-payments")) {
       payload = { totals: { paid_minor: 0, outstanding_minor: 0 }, suppliers: [] };
     }
+    if (url.pathname === "/api/medicines/count") payload = { count: 0 };
     if (url.pathname.endsWith("/analytics/dashboard")) {
       payload = {
         patient_language_counts: {},

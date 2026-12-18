@@ -247,6 +247,12 @@ def test_pdf_upload_review_gate_search_and_source_citations():
     assert result.json()[0]["reference_title"] == "Synthetic fixture reference"
     assert result.json()[0]["reference_edition"] == "Fixture edition"
     assert result.json()[0]["source_page"] == 1
+    one_character_search = client.get(
+        "/api/clinical-reference/search",
+        params={"q": diagnosis[0], "category": "adult"},
+    )
+    assert one_character_search.status_code == 200
+    assert any(item["diagnosis"] == diagnosis for item in one_character_search.json())
     assert client.get(
         "/api/clinical-reference/search",
         params={"q": "Fixture alias", "category": "pediatric"},

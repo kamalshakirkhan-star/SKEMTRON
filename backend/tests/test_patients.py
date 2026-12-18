@@ -142,7 +142,12 @@ def test_patient_can_be_found_by_code_phone_or_name():
 
     partial_match = client.get("/api/patients", params={"search": "Searchable"})
     assert partial_match.status_code == 200
-    assert all(item["id"] != patient["id"] for item in partial_match.json())
+    assert any(item["id"] == patient["id"] for item in partial_match.json())
+
+    for term in ("Searchable 778", "S", "778"):
+        partial_match = client.get("/api/patients", params={"search": term})
+        assert partial_match.status_code == 200
+        assert any(item["id"] == patient["id"] for item in partial_match.json())
 
     with SessionLocal() as db:
         db.query(Patient).filter(Patient.id == uuid.UUID(patient["id"])).delete()

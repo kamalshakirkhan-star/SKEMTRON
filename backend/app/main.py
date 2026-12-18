@@ -36,7 +36,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
-from sqlalchemy import or_, func, text
+from sqlalchemy import and_, or_, func, text, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from pydantic import ValidationError
@@ -69,6 +69,11 @@ from app.models import (
     PurchaseOrderLine,
     Sale,
     SaleLine,
+    PatientCreditAllocation,
+    PatientCreditItem,
+    PatientCreditLedgerEntry,
+    PatientCreditPayment,
+    PatientCreditTransaction,
     Supplier,
     SupplierPayment,
 )
@@ -81,6 +86,9 @@ from app.schemas import (
     PurchaseInvoiceResponse,
     SaleCreate,
     SaleResponse,
+    PatientCreditSaleCreate,
+    PatientCreditPaymentCreate,
+    PatientCreditAdjustmentCreate,
     AccountCreate,
     AccountResponse,
     CashCloseCreate,
@@ -126,6 +134,32 @@ from app.clinical_reference_service import (
 BUSINESS_TIMEZONE = ZoneInfo("Asia/Riyadh")
 
 logger = logging.getLogger(__name__)
+
+
+def partial_search_condition(
+    search: str,
+    text_columns: tuple,
+    phone_columns: tuple = (),
+):
+    terms = [term for term in search.strip().split() if term]
+    conditions = []
+    for term in terms:
+        escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
+        matches = [column.ilike(pattern, escape="\\") for column in text_columns]
+        if term.isdigit() and phone_columns:
+            for column in phone_columns:
+                normalized_phone = column
+                for separator in ("+", "-", " ", "(", ")", "."):
+                    normalized_phone = func.replace(normalized_phone, separator, "")
+                matches.append(normalized_phone.like(f"%{term}%"))
+        else:
+            matches.extend(
+                column.ilike(pattern, escape="\\")
+                for column in phone_columns
+            )
+        conditions.append(or_(*matches))
+    return and_(*conditions) if conditions else None
 
 if os.getenv("SKEMTRON_TESSERACT_CMD"):
     pytesseract.pytesseract.tesseract_cmd = os.environ["SKEMTRON_TESSERACT_CMD"]
@@ -297,24 +331,11 @@ def list_patients(
 ):
     query = db.query(Patient)
     if search:
-        term = search.strip()
-        normalized_phone = "".join(character for character in term if character.isdigit())
-        phone_filter = normalized_phone if normalized_phone else term
-        phone_records = db.query(Patient).filter(Patient.phone.is_not(None)).all()
-        matching_ids = []
-        for patient_record in phone_records:
-            patient_phone = "".join(
-                character for character in (patient_record.phone or "") if character.isdigit()
-            )
-            if patient_phone and patient_phone == phone_filter:
-                matching_ids.append(patient_record.id)
-        query = query.filter(
-            or_(
-                func.lower(Patient.code) == term.lower(),
-                func.lower(Patient.full_name) == term.lower(),
-                Patient.id.in_(matching_ids),
-            )
+        condition = partial_search_condition(
+            search, (Patient.code, Patient.full_name), (Patient.phone,)
         )
+        if condition is not None:
+            query = query.filter(condition)
     return query.order_by(Patient.full_name.asc()).offset(offset).limit(limit).all()
 
 
@@ -394,29 +415,13 @@ def list_suppliers(
 ):
     query = db.query(Supplier)
     if search:
-        term = search.strip()
-        normalized_phone = "".join(character for character in term if character.isdigit())
-        matching_ids = []
-        if len(normalized_phone) >= 4:
-            phone_matches = db.query(Supplier).filter(
-                or_(Supplier.phone.is_not(None), Supplier.phone_secondary.is_not(None))
-            ).all()
-            for supplier_record in phone_matches:
-                for phone in (supplier_record.phone, supplier_record.phone_secondary):
-                    normalized = "".join(character for character in (phone or "") if character.isdigit())
-                    if normalized_phone in normalized:
-                        matching_ids.append(supplier_record.id)
-                        break
-        escaped_term = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        partial_term = f"%{escaped_term}%"
-        query = query.filter(
-            or_(
-                Supplier.code.ilike(partial_term, escape="\\"),
-                Supplier.name.ilike(partial_term, escape="\\"),
-                Supplier.vat_number.ilike(partial_term, escape="\\"),
-                Supplier.id.in_(matching_ids),
-            )
+        condition = partial_search_condition(
+            search,
+            (Supplier.code, Supplier.name, Supplier.vat_number),
+            (Supplier.phone, Supplier.phone_secondary, Supplier.representative_phone),
         )
+        if condition is not None:
+            query = query.filter(condition)
     return query.order_by(Supplier.name.asc()).offset(offset).limit(limit).all()
 
 
@@ -634,6 +639,14 @@ def list_medicines(
             )
         )
     return query.order_by(Medicine.brand_name.asc()).offset(offset).limit(limit).all()
+
+
+@app.get("/api/medicines/count")
+def count_medicines(
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist", "Accountant")),
+):
+    return {"count": db.query(func.count(Medicine.id)).scalar()}
 
 
 @app.post(
@@ -1135,6 +1148,16 @@ def create_sale(
 ):
     if payload.patient_id is not None and not db.get(Patient, payload.patient_id):
         raise HTTPException(status_code=404, detail="Patient not found")
+    if payload.payment_method == "credit":
+        if payload.patient_id is None:
+            raise HTTPException(status_code=422, detail="Select a registered patient for a credit sale")
+        if payload.currency.upper() != "SAR":
+            raise HTTPException(status_code=422, detail="Patient credit sales must use SAR")
+        if payload.amount_paid_minor != 0:
+            raise HTTPException(
+                status_code=422,
+                detail="Record credit sale payments in the Patient Credit Management payment section",
+            )
 
     if db.query(Sale).filter(Sale.receipt_number == payload.receipt_number.strip()).first():
         raise HTTPException(status_code=409, detail="This receipt number already exists")
@@ -1166,16 +1189,79 @@ def create_sale(
     db.add(sale)
     db.flush()
 
+    sale_lines = []
     for line in payload.lines:
-        db.add(
-            SaleLine(
-                sale_id=sale.id,
-                description=line.description.strip(),
-                quantity=line.quantity,
-                unit_price_minor=line.unit_price_minor,
-                tax_minor=line.tax_minor,
-                line_total_minor=(line.quantity * line.unit_price_minor) + line.tax_minor,
+        sale_line = SaleLine(
+            sale_id=sale.id,
+            description=line.description.strip(),
+            quantity=line.quantity,
+            unit_price_minor=line.unit_price_minor,
+            tax_minor=line.tax_minor,
+            line_total_minor=(line.quantity * line.unit_price_minor) + line.tax_minor,
+        )
+        sale_lines.append(sale_line)
+        db.add(sale_line)
+
+    if payload.payment_method == "credit":
+        if total_minor <= 0:
+            raise HTTPException(status_code=422, detail="A patient credit sale must have a positive total")
+        db.flush()
+        now = datetime.now(timezone.utc)
+        transaction_number = f"PCS-POS-{sale.id.hex[:16].upper()}"
+        credit_transaction = PatientCreditTransaction(
+            transaction_number=transaction_number,
+            idempotency_key=f"pos-sale-{sale.id}",
+            request_hash=patient_credit_request_hash(payload.model_dump(mode="json")),
+            patient_id=sale.patient_id,
+            sale_id=sale.id,
+            total_minor=total_minor,
+            outstanding_minor=total_minor,
+            currency="SAR",
+            created_by=user.id if user else None,
+            created_at=now,
+        )
+        db.add(credit_transaction)
+        db.flush()
+        for sale_line in sale_lines:
+            db.add(
+                PatientCreditItem(
+                    credit_transaction_id=credit_transaction.id,
+                    sale_line_id=sale_line.id,
+                    medicine_id=None,
+                    description=sale_line.description,
+                    quantity=sale_line.quantity,
+                    unit_price_minor=sale_line.unit_price_minor,
+                    line_total_minor=sale_line.line_total_minor,
+                )
             )
+        db.add(
+            PatientCreditLedgerEntry(
+                entry_number=f"PCL-{uuid.uuid4().hex[:16].upper()}",
+                patient_id=sale.patient_id,
+                credit_transaction_id=credit_transaction.id,
+                entry_type="credit_sale",
+                description=f"POS credit sale {transaction_number}",
+                debit_minor=total_minor,
+                credit_minor=0,
+                created_by=user.id if user else None,
+                created_at=now,
+            )
+        )
+        accounts_receivable = patient_credit_account(
+            db, "PATIENT-AR", "Patient Accounts Receivable", "asset"
+        )
+        credit_sales = patient_credit_account(
+            db, "PATIENT-CREDIT-SALES", "Patient Credit Sales", "revenue"
+        )
+        post_patient_credit_journal(
+            db,
+            f"PCJ-{uuid.uuid4().hex[:16].upper()}",
+            f"Patient POS credit sale {transaction_number}",
+            now.astimezone(BUSINESS_TIMEZONE).date(),
+            accounts_receivable,
+            credit_sales,
+            total_minor,
+            user.id if user else None,
         )
 
     db.commit()
@@ -1189,6 +1275,1053 @@ def list_sales(
     db: Session = Depends(get_db),
 ):
     return db.query(Sale).order_by(Sale.posted_at.desc()).limit(limit).all()
+
+
+def patient_credit_status(transaction: PatientCreditTransaction, paid_minor: int) -> str:
+    if transaction.outstanding_minor == 0:
+        return "paid"
+    if paid_minor == 0 and transaction.outstanding_minor >= transaction.total_minor:
+        return "unpaid"
+    return "partially_paid"
+
+
+def patient_credit_transaction_response(
+    db: Session,
+    transaction: PatientCreditTransaction,
+) -> dict:
+    patient = db.get(Patient, transaction.patient_id)
+    items = (
+        db.query(PatientCreditItem)
+        .filter(PatientCreditItem.credit_transaction_id == transaction.id)
+        .order_by(PatientCreditItem.id.asc())
+        .all()
+    )
+    paid_minor = (
+        db.query(func.coalesce(func.sum(PatientCreditAllocation.amount_minor), 0))
+        .filter(PatientCreditAllocation.credit_transaction_id == transaction.id)
+        .scalar()
+    )
+    payments = (
+        db.query(PatientCreditPayment, PatientCreditAllocation.amount_minor)
+        .join(
+            PatientCreditAllocation,
+            PatientCreditAllocation.payment_id == PatientCreditPayment.id,
+        )
+        .filter(PatientCreditAllocation.credit_transaction_id == transaction.id)
+        .order_by(PatientCreditPayment.payment_date.asc(), PatientCreditPayment.created_at.asc())
+        .all()
+    )
+    return {
+        "id": str(transaction.id),
+        "transaction_number": transaction.transaction_number,
+        "patient_id": str(transaction.patient_id),
+        "patient_name": patient.full_name if patient else "Unknown patient",
+        "patient_code": patient.code if patient else "",
+        "patient_phone": patient.phone if patient else None,
+        "sale_id": str(transaction.sale_id),
+        "created_at": transaction.created_at.isoformat(),
+        "currency": transaction.currency,
+        "total_minor": transaction.total_minor,
+        "paid_minor": paid_minor,
+        "outstanding_minor": transaction.outstanding_minor,
+        "status": patient_credit_status(transaction, paid_minor),
+        "products": [
+            {
+                "id": str(item.id),
+                "medicine_id": str(item.medicine_id) if item.medicine_id else None,
+                "description": item.description,
+                "quantity": item.quantity,
+                "unit_price_minor": item.unit_price_minor,
+                "line_total_minor": item.line_total_minor,
+            }
+            for item in items
+        ],
+        "payments": [
+            {
+                "id": str(payment.id),
+                "payment_number": payment.payment_number,
+                "payment_date": payment.payment_date.isoformat(),
+                "amount_minor": amount_minor,
+                "payment_method": payment.payment_method,
+                "reference": payment.reference,
+                "notes": payment.notes,
+            }
+            for payment, amount_minor in payments
+        ],
+    }
+
+
+def patient_credit_transactions_response(
+    db: Session,
+    transactions: list[PatientCreditTransaction],
+) -> list[dict]:
+    if not transactions:
+        return []
+    transaction_ids = [transaction.id for transaction in transactions]
+    patient_ids = {transaction.patient_id for transaction in transactions}
+    patients = {
+        patient.id: patient
+        for patient in db.query(Patient).filter(Patient.id.in_(patient_ids)).all()
+    }
+    products: dict[uuid.UUID, list[PatientCreditItem]] = {}
+    for item in (
+        db.query(PatientCreditItem)
+        .filter(PatientCreditItem.credit_transaction_id.in_(transaction_ids))
+        .order_by(PatientCreditItem.id.asc())
+        .all()
+    ):
+        products.setdefault(item.credit_transaction_id, []).append(item)
+    paid = dict(
+        db.query(
+            PatientCreditAllocation.credit_transaction_id,
+            func.sum(PatientCreditAllocation.amount_minor),
+        )
+        .filter(PatientCreditAllocation.credit_transaction_id.in_(transaction_ids))
+        .group_by(PatientCreditAllocation.credit_transaction_id)
+        .all()
+    )
+    payment_rows = (
+        db.query(
+            PatientCreditAllocation.credit_transaction_id,
+            PatientCreditPayment,
+            PatientCreditAllocation.amount_minor,
+        )
+        .join(
+            PatientCreditPayment,
+            PatientCreditPayment.id == PatientCreditAllocation.payment_id,
+        )
+        .filter(PatientCreditAllocation.credit_transaction_id.in_(transaction_ids))
+        .order_by(
+            PatientCreditPayment.payment_date.asc(),
+            PatientCreditPayment.created_at.asc(),
+        )
+        .all()
+    )
+    payments: dict[uuid.UUID, list[tuple[PatientCreditPayment, int]]] = {}
+    for transaction_id, payment, amount_minor in payment_rows:
+        payments.setdefault(transaction_id, []).append((payment, amount_minor))
+
+    responses = []
+    for transaction in transactions:
+        patient = patients.get(transaction.patient_id)
+        paid_minor = paid.get(transaction.id, 0)
+        responses.append(
+            {
+                "id": str(transaction.id),
+                "transaction_number": transaction.transaction_number,
+                "patient_id": str(transaction.patient_id),
+                "patient_name": patient.full_name if patient else "Unknown patient",
+                "patient_code": patient.code if patient else "",
+                "patient_phone": patient.phone if patient else None,
+                "sale_id": str(transaction.sale_id),
+                "created_at": transaction.created_at.isoformat(),
+                "currency": transaction.currency,
+                "total_minor": transaction.total_minor,
+                "paid_minor": paid_minor,
+                "outstanding_minor": transaction.outstanding_minor,
+                "status": patient_credit_status(transaction, paid_minor),
+                "products": [
+                    {
+                        "id": str(item.id),
+                        "medicine_id": str(item.medicine_id) if item.medicine_id else None,
+                        "description": item.description,
+                        "quantity": item.quantity,
+                        "unit_price_minor": item.unit_price_minor,
+                        "line_total_minor": item.line_total_minor,
+                    }
+                    for item in products.get(transaction.id, [])
+                ],
+                "payments": [
+                    {
+                        "id": str(payment.id),
+                        "payment_number": payment.payment_number,
+                        "payment_date": payment.payment_date.isoformat(),
+                        "amount_minor": amount_minor,
+                        "payment_method": payment.payment_method,
+                        "reference": payment.reference,
+                        "notes": payment.notes,
+                    }
+                    for payment, amount_minor in payments.get(transaction.id, [])
+                ],
+            }
+        )
+    return responses
+
+
+def patient_credit_request_hash(payload: object) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def patient_credit_account(
+    db: Session,
+    code: str,
+    name: str,
+    account_type: str,
+) -> Account:
+    account = db.query(Account).filter(Account.code == code).first()
+    if account:
+        if account.account_type != account_type or not account.is_active:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Accounting account {code} must be active and have type {account_type}",
+            )
+        return account
+    account = Account(
+        code=code,
+        name=name,
+        account_type=account_type,
+        is_active=True,
+    )
+    db.add(account)
+    db.flush()
+    return account
+
+
+def post_patient_credit_journal(
+    db: Session,
+    entry_number: str,
+    description: str,
+    entry_date: date,
+    debit_account: Account,
+    credit_account: Account,
+    amount_minor: int,
+    actor_id: uuid.UUID | None,
+) -> None:
+    entry = JournalEntry(
+        entry_number=entry_number,
+        description=description,
+        entry_date=entry_date,
+        status="posted",
+        posted_at=datetime.now(timezone.utc),
+    )
+    db.add(entry)
+    db.flush()
+    db.add_all(
+        [
+            JournalLine(
+                journal_entry_id=entry.id,
+                account_id=debit_account.id,
+                debit_minor=amount_minor,
+                credit_minor=0,
+            ),
+            JournalLine(
+                journal_entry_id=entry.id,
+                account_id=credit_account.id,
+                debit_minor=0,
+                credit_minor=amount_minor,
+            ),
+        ]
+    )
+
+
+def create_patient_credit_sale(
+    payload: PatientCreditSaleCreate,
+    db: Session,
+    user: User | None,
+) -> PatientCreditTransaction:
+    request_hash = patient_credit_request_hash(payload.model_dump(mode="json"))
+    idempotency_key = payload.idempotency_key.strip()
+    existing = (
+        db.query(PatientCreditTransaction)
+        .filter(PatientCreditTransaction.idempotency_key == idempotency_key)
+        .first()
+    )
+    if existing:
+        if existing.request_hash != request_hash:
+            raise HTTPException(status_code=409, detail="This credit sale key was already used with different details")
+        return existing
+
+    patient = db.get(Patient, payload.patient_id)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient not found")
+
+    medicine_ids = {line.medicine_id for line in payload.lines}
+    medicines = {
+        medicine.id: medicine
+        for medicine in db.query(Medicine).filter(Medicine.id.in_(medicine_ids)).all()
+    }
+    if len(medicines) != len(medicine_ids):
+        raise HTTPException(status_code=404, detail="One or more selected medicines are no longer available")
+
+    calculated_lines = []
+    total_minor = 0
+    for line in payload.lines:
+        line_total_minor = line.quantity * line.unit_price_minor
+        if line_total_minor > 2_000_000_000:
+            raise HTTPException(status_code=422, detail="A credit sale line exceeds the supported amount")
+        total_minor += line_total_minor
+        calculated_lines.append((line, medicines[line.medicine_id], line_total_minor))
+    if total_minor <= 0 or total_minor > 2_000_000_000:
+        raise HTTPException(status_code=422, detail="Credit sale total must be between SAR 0.01 and SAR 20,000,000")
+
+    now = datetime.now(timezone.utc)
+    transaction_number = f"PCS-{now.astimezone(BUSINESS_TIMEZONE):%Y%m%d}-{uuid.uuid4().hex[:10].upper()}"
+    sale = Sale(
+        patient_id=patient.id,
+        receipt_number=transaction_number,
+        currency="SAR",
+        payment_method="credit",
+        subtotal_minor=total_minor,
+        tax_minor=0,
+        total_minor=total_minor,
+        amount_paid_minor=0,
+        change_minor=0,
+        status="posted",
+        posted_at=now,
+    )
+    db.add(sale)
+    db.flush()
+
+    transaction = PatientCreditTransaction(
+        transaction_number=transaction_number,
+        idempotency_key=idempotency_key,
+        request_hash=request_hash,
+        patient_id=patient.id,
+        sale_id=sale.id,
+        total_minor=total_minor,
+        outstanding_minor=total_minor,
+        currency="SAR",
+        created_by=user.id if user else None,
+        created_at=now,
+    )
+    db.add(transaction)
+    db.flush()
+
+    for line, medicine, line_total_minor in calculated_lines:
+        sale_line = SaleLine(
+            sale_id=sale.id,
+            description=" ".join(
+                value for value in (medicine.brand_name, medicine.strength, medicine.dosage_form) if value
+            ),
+            quantity=line.quantity,
+            unit_price_minor=line.unit_price_minor,
+            tax_minor=0,
+            line_total_minor=line_total_minor,
+        )
+        db.add(sale_line)
+        db.flush()
+        db.add(
+            PatientCreditItem(
+                credit_transaction_id=transaction.id,
+                sale_line_id=sale_line.id,
+                medicine_id=medicine.id,
+                description=sale_line.description,
+                quantity=line.quantity,
+                unit_price_minor=line.unit_price_minor,
+                line_total_minor=line_total_minor,
+            )
+        )
+
+    db.add(
+        PatientCreditLedgerEntry(
+            entry_number=f"PCL-{uuid.uuid4().hex[:16].upper()}",
+            patient_id=patient.id,
+            credit_transaction_id=transaction.id,
+            entry_type="credit_sale",
+            description=f"Credit sale {transaction_number}",
+            debit_minor=total_minor,
+            credit_minor=0,
+            created_by=user.id if user else None,
+            created_at=now,
+        )
+    )
+    accounts_receivable = patient_credit_account(db, "PATIENT-AR", "Patient Accounts Receivable", "asset")
+    credit_sales = patient_credit_account(db, "PATIENT-CREDIT-SALES", "Patient Credit Sales", "revenue")
+    post_patient_credit_journal(
+        db,
+        f"PCJ-{uuid.uuid4().hex[:16].upper()}",
+        f"Patient credit sale {transaction_number}",
+        now.astimezone(BUSINESS_TIMEZONE).date(),
+        accounts_receivable,
+        credit_sales,
+        total_minor,
+        user.id if user else None,
+    )
+    return transaction
+
+
+@app.get("/api/credit/summary")
+def patient_credit_summary(
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Cashier", "Manager", "Pharmacist", "Accountant")),
+):
+    total_sales = db.query(func.coalesce(func.sum(PatientCreditTransaction.total_minor), 0)).scalar()
+    total_paid = db.query(func.coalesce(func.sum(PatientCreditPayment.amount_minor), 0)).scalar()
+    total_outstanding = db.query(func.coalesce(func.sum(PatientCreditTransaction.outstanding_minor), 0)).scalar()
+    patient_count = (
+        db.query(func.count(func.distinct(PatientCreditTransaction.patient_id)))
+        .filter(PatientCreditTransaction.outstanding_minor > 0)
+        .scalar()
+    )
+    return {
+        "total_credit_sales_minor": total_sales,
+        "total_payments_received_minor": total_paid,
+        "total_outstanding_minor": total_outstanding,
+        "patients_with_outstanding": patient_count,
+        "currency": "SAR",
+    }
+
+
+@app.get("/api/credit/patients")
+def search_patient_credit_patients(
+    search: str | None = Query(default=None, max_length=200),
+    limit: int = Query(default=30, ge=1, le=100),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Cashier", "Manager", "Pharmacist", "Accountant")),
+):
+    query = db.query(Patient)
+    if search and search.strip():
+        term = search.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{term}%"
+        query = query.filter(
+            or_(
+                Patient.full_name.ilike(pattern, escape="\\"),
+                Patient.code.ilike(pattern, escape="\\"),
+                Patient.phone.ilike(pattern, escape="\\"),
+            )
+        )
+    patients = query.order_by(Patient.full_name.asc()).limit(limit).all()
+    if not patients:
+        return []
+    totals = dict(
+        db.query(
+            PatientCreditTransaction.patient_id,
+            func.coalesce(func.sum(PatientCreditTransaction.total_minor), 0),
+            func.coalesce(func.sum(PatientCreditTransaction.outstanding_minor), 0),
+        )
+        .filter(PatientCreditTransaction.patient_id.in_([patient.id for patient in patients]))
+        .group_by(PatientCreditTransaction.patient_id)
+        .all()
+    )
+    payments = dict(
+        db.query(
+            PatientCreditPayment.patient_id,
+            func.coalesce(func.sum(PatientCreditPayment.amount_minor), 0),
+        )
+        .filter(PatientCreditPayment.patient_id.in_([patient.id for patient in patients]))
+        .group_by(PatientCreditPayment.patient_id)
+        .all()
+    )
+    return [
+        {
+            "id": str(patient.id),
+            "code": patient.code,
+            "full_name": patient.full_name,
+            "phone": patient.phone,
+            "total_credit_minor": totals.get(patient.id, (0, 0))[0],
+            "outstanding_minor": totals.get(patient.id, (0, 0))[1],
+            "paid_minor": payments.get(patient.id, 0),
+        }
+        for patient in patients
+    ]
+
+
+@app.get("/api/credit/patients/{patient_id}")
+def get_patient_credit_history(
+    patient_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Cashier", "Manager", "Pharmacist", "Accountant")),
+):
+    patient = db.get(Patient, patient_id)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient not found")
+    transactions = (
+        db.query(PatientCreditTransaction)
+        .filter(PatientCreditTransaction.patient_id == patient.id)
+        .order_by(PatientCreditTransaction.created_at.desc())
+        .limit(500)
+        .all()
+    )
+    total_credit = (
+        db.query(func.coalesce(func.sum(PatientCreditTransaction.total_minor), 0))
+        .filter(PatientCreditTransaction.patient_id == patient.id)
+        .scalar()
+    )
+    total_outstanding = (
+        db.query(func.coalesce(func.sum(PatientCreditTransaction.outstanding_minor), 0))
+        .filter(PatientCreditTransaction.patient_id == patient.id)
+        .scalar()
+    )
+    total_paid = (
+        db.query(func.coalesce(func.sum(PatientCreditPayment.amount_minor), 0))
+        .filter(PatientCreditPayment.patient_id == patient.id)
+        .scalar()
+    )
+    return {
+        "patient": {
+            "id": str(patient.id),
+            "code": patient.code,
+            "full_name": patient.full_name,
+            "phone": patient.phone,
+        },
+        "total_credit_minor": total_credit,
+        "total_paid_minor": total_paid,
+        "outstanding_minor": total_outstanding,
+        "transactions": patient_credit_transactions_response(db, transactions),
+    }
+
+
+@app.post("/api/credit/sales", status_code=status.HTTP_201_CREATED)
+def post_patient_credit_sale(
+    payload: PatientCreditSaleCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Cashier", "Manager", "Pharmacist")),
+):
+    try:
+        transaction = create_patient_credit_sale(payload, db, user)
+        db.commit()
+        db.refresh(transaction)
+        return patient_credit_transaction_response(db, transaction)
+    except IntegrityError as exc:
+        db.rollback()
+        existing = (
+            db.query(PatientCreditTransaction)
+            .filter(PatientCreditTransaction.idempotency_key == payload.idempotency_key.strip())
+            .first()
+        )
+        request_hash = patient_credit_request_hash(payload.model_dump(mode="json"))
+        if existing and existing.request_hash == request_hash:
+            return patient_credit_transaction_response(db, existing)
+        raise HTTPException(status_code=409, detail="Credit sale could not be saved because a record already exists") from exc
+
+
+@app.get("/api/credit/sales")
+def list_patient_credit_sales(
+    search: str | None = Query(default=None, max_length=200),
+    status_filter: str | None = Query(default=None, alias="status", pattern="^(unpaid|partially_paid|paid)$"),
+    date_from: date | None = None,
+    date_to: date | None = None,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Cashier", "Manager", "Pharmacist", "Accountant")),
+):
+    query = (
+        db.query(PatientCreditTransaction)
+        .join(Patient, Patient.id == PatientCreditTransaction.patient_id)
+    )
+    if search and search.strip():
+        term = search.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{term}%"
+        matching_transactions = (
+            db.query(PatientCreditItem.credit_transaction_id)
+            .filter(PatientCreditItem.description.ilike(pattern, escape="\\"))
+        )
+        query = query.filter(
+            or_(
+                PatientCreditTransaction.transaction_number.ilike(pattern, escape="\\"),
+                Patient.full_name.ilike(pattern, escape="\\"),
+                Patient.phone.ilike(pattern, escape="\\"),
+                Patient.code.ilike(pattern, escape="\\"),
+                PatientCreditTransaction.id.in_(matching_transactions),
+            )
+        )
+    if date_from:
+        query = query.filter(
+            PatientCreditTransaction.created_at >= datetime.combine(date_from, time.min)
+        )
+    if date_to:
+        query = query.filter(
+            PatientCreditTransaction.created_at < datetime.combine(date_to + timedelta(days=1), time.min)
+        )
+    if status_filter == "paid":
+        query = query.filter(PatientCreditTransaction.outstanding_minor == 0)
+    elif status_filter == "unpaid":
+        query = query.filter(PatientCreditTransaction.outstanding_minor == PatientCreditTransaction.total_minor)
+    elif status_filter == "partially_paid":
+        query = query.filter(
+            PatientCreditTransaction.outstanding_minor > 0,
+            PatientCreditTransaction.outstanding_minor != PatientCreditTransaction.total_minor,
+        )
+
+    total = query.count()
+    transactions = (
+        query.order_by(PatientCreditTransaction.created_at.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    return {
+        "total": total,
+        "items": patient_credit_transactions_response(db, transactions),
+    }
+
+
+@app.get("/api/credit/sales/export.xlsx")
+def export_patient_credit_sales(
+    search: str | None = Query(default=None, max_length=200),
+    status_filter: str | None = Query(default=None, alias="status", pattern="^(unpaid|partially_paid|paid)$"),
+    date_from: date | None = None,
+    date_to: date | None = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist", "Accountant")),
+):
+    result = list_patient_credit_sales(search, status_filter, date_from, date_to, 500, 0, db, user)
+    items = list(result["items"])
+    for offset in range(500, result["total"], 500):
+        batch = list_patient_credit_sales(
+            search, status_filter, date_from, date_to, 500, offset, db, user
+        )
+        items.extend(batch["items"])
+    rows = []
+    for item in items:
+        rows.append(
+            [
+                item["transaction_number"],
+                item["created_at"],
+                item["patient_name"],
+                item["patient_phone"] or "",
+                ", ".join(product["description"] for product in item["products"]),
+                item["total_minor"] / 100,
+                item["paid_minor"] / 100,
+                item["outstanding_minor"] / 100,
+                item["status"].replace("_", " ").upper(),
+            ]
+        )
+    workbook = _make_medicine_workbook(
+        "Patient Credit Sales",
+        ["Currency: SAR", f"Matching records: {result['total']}"],
+        [
+            "Transaction ID", "Date", "Patient", "Mobile", "Products",
+            "Total credit (SAR)", "Paid (SAR)", "Outstanding (SAR)", "Status",
+        ],
+        rows,
+    )
+    return _workbook_response(workbook, "skemtron-patient-credit-sales.xlsx")
+
+
+@app.get("/api/credit/sales/{credit_transaction_id}")
+def get_patient_credit_sale(
+    credit_transaction_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Cashier", "Manager", "Pharmacist", "Accountant")),
+):
+    transaction = db.get(PatientCreditTransaction, credit_transaction_id)
+    if not transaction:
+        raise HTTPException(status_code=404, detail="Credit sale not found")
+    return patient_credit_transaction_response(db, transaction)
+
+
+@app.post("/api/credit/payments", status_code=status.HTTP_201_CREATED)
+def process_patient_credit_payment(
+    payload: PatientCreditPaymentCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Cashier", "Manager", "Pharmacist")),
+):
+    request_hash = patient_credit_request_hash(payload.model_dump(mode="json"))
+    idempotency_key = payload.idempotency_key.strip()
+    existing = (
+        db.query(PatientCreditPayment)
+        .filter(PatientCreditPayment.idempotency_key == idempotency_key)
+        .first()
+    )
+    if existing:
+        if existing.request_hash != request_hash:
+            raise HTTPException(status_code=409, detail="This payment key was already used with different details")
+        return patient_credit_payment_response(db, existing)
+
+    patient = db.get(Patient, payload.patient_id)
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient not found")
+    transactions_query = db.query(PatientCreditTransaction).filter(
+        PatientCreditTransaction.patient_id == patient.id,
+        PatientCreditTransaction.outstanding_minor > 0,
+    )
+    if payload.credit_transaction_id:
+        transactions_query = transactions_query.filter(
+            PatientCreditTransaction.id == payload.credit_transaction_id
+        )
+    transactions = transactions_query.order_by(
+        PatientCreditTransaction.created_at.asc(),
+        PatientCreditTransaction.id.asc(),
+    ).all()
+    if not transactions:
+        raise HTTPException(status_code=404, detail="No outstanding credit sale was found for this patient")
+    available_minor = sum(transaction.outstanding_minor for transaction in transactions)
+    if payload.amount_minor > available_minor:
+        raise HTTPException(status_code=422, detail="Payment cannot exceed the outstanding balance")
+    if payload.credit_transaction_id and payload.amount_minor > transactions[0].outstanding_minor:
+        raise HTTPException(status_code=422, detail="Payment cannot exceed the selected transaction balance")
+
+    now = datetime.now(timezone.utc)
+    payment_number = f"PCP-{now.astimezone(BUSINESS_TIMEZONE):%Y%m%d}-{uuid.uuid4().hex[:10].upper()}"
+    payment = PatientCreditPayment(
+        payment_number=payment_number,
+        idempotency_key=idempotency_key,
+        request_hash=request_hash,
+        patient_id=patient.id,
+        amount_minor=payload.amount_minor,
+        outstanding_after_minor=available_minor - payload.amount_minor,
+        payment_date=payload.payment_date,
+        payment_method=payload.payment_method,
+        reference=payload.reference.strip() if payload.reference else None,
+        notes=payload.notes.strip() if payload.notes else None,
+        created_by=user.id if user else None,
+        created_at=now,
+    )
+    db.add(payment)
+    db.flush()
+
+    remaining_minor = payload.amount_minor
+    for transaction in transactions:
+        if remaining_minor == 0:
+            break
+        allocation_minor = min(transaction.outstanding_minor, remaining_minor)
+        result = db.execute(
+            update(PatientCreditTransaction)
+            .where(
+                PatientCreditTransaction.id == transaction.id,
+                PatientCreditTransaction.patient_id == patient.id,
+                PatientCreditTransaction.outstanding_minor >= allocation_minor,
+            )
+            .values(outstanding_minor=PatientCreditTransaction.outstanding_minor - allocation_minor)
+        )
+        if result.rowcount != 1:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Outstanding balance changed; refresh and retry the payment")
+        db.add(
+            PatientCreditAllocation(
+                payment_id=payment.id,
+                credit_transaction_id=transaction.id,
+                amount_minor=allocation_minor,
+            )
+        )
+        remaining_minor -= allocation_minor
+    if remaining_minor:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Payment could not be fully allocated; refresh and retry")
+    payment.outstanding_after_minor = (
+        db.query(func.coalesce(func.sum(PatientCreditTransaction.outstanding_minor), 0))
+        .filter(PatientCreditTransaction.patient_id == patient.id)
+        .scalar()
+    )
+
+    db.add(
+        PatientCreditLedgerEntry(
+            entry_number=f"PCL-{uuid.uuid4().hex[:16].upper()}",
+            patient_id=patient.id,
+            payment_id=payment.id,
+            entry_type="credit_payment",
+            description=f"Credit payment {payment_number}",
+            debit_minor=0,
+            credit_minor=payment.amount_minor,
+            payment_method=payment.payment_method,
+            created_by=user.id if user else None,
+            created_at=now,
+        )
+    )
+    accounts_receivable = patient_credit_account(db, "PATIENT-AR", "Patient Accounts Receivable", "asset")
+    payment_account_config = {
+        "cash": ("PATIENT-CREDIT-CASH", "Patient Credit Cash", "asset"),
+        "card": ("PATIENT-CREDIT-CARD", "Patient Credit Card Receipts", "asset"),
+        "bank_transfer": ("PATIENT-CREDIT-BANK", "Patient Credit Bank Receipts", "asset"),
+        "other": ("PATIENT-CREDIT-OTHER", "Other Patient Credit Receipts", "asset"),
+    }
+    code, name, account_type = payment_account_config[payment.payment_method]
+    payment_account = patient_credit_account(db, code, name, account_type)
+    post_patient_credit_journal(
+        db,
+        f"PCJ-{uuid.uuid4().hex[:16].upper()}",
+        f"Patient credit payment {payment_number}",
+        payment.payment_date,
+        payment_account,
+        accounts_receivable,
+        payment.amount_minor,
+        user.id if user else None,
+    )
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        existing = (
+            db.query(PatientCreditPayment)
+            .filter(PatientCreditPayment.idempotency_key == idempotency_key)
+            .first()
+        )
+        if existing and existing.request_hash == request_hash:
+            return patient_credit_payment_response(db, existing)
+        raise HTTPException(status_code=409, detail="Payment could not be saved because a record already exists") from exc
+    db.refresh(payment)
+    return patient_credit_payment_response(db, payment)
+
+
+def patient_credit_payment_response(db: Session, payment: PatientCreditPayment) -> dict:
+    allocations = (
+        db.query(
+            PatientCreditAllocation,
+            PatientCreditTransaction.transaction_number,
+            PatientCreditTransaction.created_at,
+        )
+        .join(
+            PatientCreditTransaction,
+            PatientCreditTransaction.id == PatientCreditAllocation.credit_transaction_id,
+        )
+        .filter(PatientCreditAllocation.payment_id == payment.id)
+        .order_by(PatientCreditTransaction.created_at.asc(), PatientCreditTransaction.id.asc())
+        .all()
+    )
+    patient = db.get(Patient, payment.patient_id)
+    return {
+        "id": str(payment.id),
+        "payment_number": payment.payment_number,
+        "patient_id": str(payment.patient_id),
+        "patient_name": patient.full_name if patient else "Unknown patient",
+        "patient_code": patient.code if patient else "",
+        "patient_phone": patient.phone if patient else None,
+        "amount_minor": payment.amount_minor,
+        "payment_date": payment.payment_date.isoformat(),
+        "payment_method": payment.payment_method,
+        "reference": payment.reference,
+        "notes": payment.notes,
+        "created_at": payment.created_at.isoformat(),
+        "allocations": [
+            {
+                "transaction_number": transaction_number,
+                "amount_minor": allocation.amount_minor,
+            }
+            for allocation, transaction_number, _created_at in allocations
+        ],
+        "outstanding_minor": payment.outstanding_after_minor,
+    }
+
+
+@app.get("/api/credit/payments/{payment_id}")
+def get_patient_credit_payment(
+    payment_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Cashier", "Manager", "Pharmacist", "Accountant")),
+):
+    payment = db.get(PatientCreditPayment, payment_id)
+    if not payment:
+        raise HTTPException(status_code=404, detail="Credit payment not found")
+    return patient_credit_payment_response(db, payment)
+
+
+@app.post("/api/credit/adjustments", status_code=status.HTTP_201_CREATED)
+def adjust_patient_credit_balance(
+    payload: PatientCreditAdjustmentCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Accountant")),
+):
+    transaction = db.get(PatientCreditTransaction, payload.credit_transaction_id)
+    if not transaction:
+        raise HTTPException(status_code=404, detail="Credit sale not found")
+    if payload.direction == "decrease" and payload.amount_minor > transaction.outstanding_minor:
+        raise HTTPException(status_code=422, detail="Adjustment cannot reduce the balance below zero")
+    difference = (
+        payload.amount_minor if payload.direction == "increase" else -payload.amount_minor
+    )
+    adjustment_query = update(PatientCreditTransaction).where(
+        PatientCreditTransaction.id == transaction.id,
+    )
+    if payload.direction == "decrease":
+        adjustment_query = adjustment_query.where(
+            PatientCreditTransaction.outstanding_minor >= payload.amount_minor
+        )
+    elif transaction.outstanding_minor + payload.amount_minor > 2_000_000_000:
+        raise HTTPException(status_code=422, detail="Adjusted balance exceeds the supported amount")
+    result = db.execute(
+        adjustment_query.values(
+            outstanding_minor=PatientCreditTransaction.outstanding_minor + difference
+        )
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Outstanding balance changed; refresh and retry the adjustment")
+
+    now = datetime.now(timezone.utc)
+    adjustment_number = f"PCA-{now.astimezone(BUSINESS_TIMEZONE):%Y%m%d}-{uuid.uuid4().hex[:10].upper()}"
+    increase = payload.direction == "increase"
+    debit_account = patient_credit_account(
+        db,
+        "PATIENT-AR" if increase else "PATIENT-CREDIT-ADJUSTMENT-EXPENSE",
+        "Patient Accounts Receivable" if increase else "Patient Credit Adjustment Expense",
+        "asset" if increase else "expense",
+    )
+    credit_account = patient_credit_account(
+        db,
+        "PATIENT-CREDIT-ADJUSTMENT-REVENUE" if increase else "PATIENT-AR",
+        "Patient Credit Adjustment Revenue" if increase else "Patient Accounts Receivable",
+        "revenue" if increase else "asset",
+    )
+    db.add(
+        PatientCreditLedgerEntry(
+            entry_number=f"PCL-{uuid.uuid4().hex[:16].upper()}",
+            patient_id=transaction.patient_id,
+            credit_transaction_id=transaction.id,
+            entry_type="credit_adjustment",
+            description=payload.reason.strip(),
+            debit_minor=payload.amount_minor if increase else 0,
+            credit_minor=0 if increase else payload.amount_minor,
+            created_by=user.id if user else None,
+            created_at=now,
+        )
+    )
+    post_patient_credit_journal(
+        db,
+        f"PCJ-{uuid.uuid4().hex[:16].upper()}",
+        f"Patient credit adjustment {adjustment_number}: {payload.reason.strip()}",
+        now.astimezone(BUSINESS_TIMEZONE).date(),
+        debit_account,
+        credit_account,
+        payload.amount_minor,
+        user.id if user else None,
+    )
+    db.commit()
+    return {
+        "adjustment_number": adjustment_number,
+        "credit_transaction_id": str(transaction.id),
+        "amount_minor": payload.amount_minor,
+        "direction": payload.direction,
+        "reason": payload.reason.strip(),
+    }
+
+
+def patient_credit_ledger_query(
+    db: Session,
+    patient_id: uuid.UUID | None = None,
+    search: str | None = None,
+    entry_type: str | None = None,
+    payment_method: str | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+):
+    entry = PatientCreditLedgerEntry
+    running_balance = func.sum(entry.debit_minor - entry.credit_minor).over(
+        partition_by=entry.patient_id,
+        order_by=(entry.created_at.asc(), entry.id.asc()),
+        rows=(None, 0),
+    ).label("running_balance_minor")
+    ledger = (
+        db.query(
+            entry.id.label("id"),
+            entry.entry_number.label("entry_number"),
+            entry.patient_id.label("patient_id"),
+            entry.credit_transaction_id.label("credit_transaction_id"),
+            entry.payment_id.label("payment_id"),
+            entry.entry_type.label("entry_type"),
+            entry.description.label("description"),
+            entry.debit_minor.label("debit_minor"),
+            entry.credit_minor.label("credit_minor"),
+            entry.payment_method.label("payment_method"),
+            entry.created_at.label("created_at"),
+            running_balance,
+        )
+        .subquery()
+    )
+    query = db.query(ledger, Patient.full_name, Patient.code, Patient.phone).join(
+        Patient, Patient.id == ledger.c.patient_id
+    )
+    if patient_id:
+        query = query.filter(ledger.c.patient_id == patient_id)
+    if entry_type:
+        query = query.filter(ledger.c.entry_type == entry_type)
+    if payment_method:
+        query = query.filter(ledger.c.payment_method == payment_method)
+    if date_from:
+        query = query.filter(ledger.c.created_at >= datetime.combine(date_from, time.min))
+    if date_to:
+        query = query.filter(
+            ledger.c.created_at < datetime.combine(date_to + timedelta(days=1), time.min)
+        )
+    if search and search.strip():
+        term = search.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{term}%"
+        query = query.filter(
+            or_(
+                Patient.full_name.ilike(pattern, escape="\\"),
+                Patient.code.ilike(pattern, escape="\\"),
+                Patient.phone.ilike(pattern, escape="\\"),
+                ledger.c.entry_number.ilike(pattern, escape="\\"),
+                ledger.c.description.ilike(pattern, escape="\\"),
+            )
+        )
+    return query.order_by(ledger.c.created_at.desc(), ledger.c.id.desc())
+
+
+@app.get("/api/credit/ledger")
+def list_patient_credit_ledger(
+    patient_id: uuid.UUID | None = None,
+    search: str | None = Query(default=None, max_length=200),
+    entry_type: str | None = Query(default=None, pattern="^(credit_sale|credit_payment|credit_adjustment)$"),
+    payment_method: str | None = Query(default=None, pattern="^(cash|card|bank_transfer|other)$"),
+    date_from: date | None = None,
+    date_to: date | None = None,
+    limit: int = Query(default=200, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Cashier", "Manager", "Pharmacist", "Accountant")),
+):
+    query = patient_credit_ledger_query(
+        db, patient_id, search, entry_type, payment_method, date_from, date_to
+    )
+    total = query.count()
+    rows = query.offset(offset).limit(limit).all()
+    return {
+        "total": total,
+        "items": [
+            {
+                "id": str(row.id),
+                "entry_number": row.entry_number,
+                "patient_id": str(row.patient_id),
+                "patient_name": row.full_name,
+                "patient_code": row.code,
+                "patient_phone": row.phone,
+                "credit_transaction_id": str(row.credit_transaction_id) if row.credit_transaction_id else None,
+                "payment_id": str(row.payment_id) if row.payment_id else None,
+                "entry_type": row.entry_type,
+                "description": row.description,
+                "debit_minor": row.debit_minor,
+                "credit_minor": row.credit_minor,
+                "payment_method": row.payment_method,
+                "created_at": row.created_at.isoformat(),
+                "running_balance_minor": row.running_balance_minor,
+            }
+            for row in rows
+        ],
+    }
+
+
+@app.get("/api/credit/ledger/export.xlsx")
+def export_patient_credit_ledger(
+    patient_id: uuid.UUID | None = None,
+    search: str | None = Query(default=None, max_length=200),
+    entry_type: str | None = Query(default=None, pattern="^(credit_sale|credit_payment|credit_adjustment)$"),
+    payment_method: str | None = Query(default=None, pattern="^(cash|card|bank_transfer|other)$"),
+    date_from: date | None = None,
+    date_to: date | None = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Manager", "Pharmacist", "Accountant")),
+):
+    query = patient_credit_ledger_query(
+        db, patient_id, search, entry_type, payment_method, date_from, date_to
+    )
+    rows_from_ledger = query.all()
+    rows = [
+        [
+            row.entry_number,
+            row.created_at.isoformat(),
+            row.full_name,
+            row.entry_type.replace("_", " ").title(),
+            row.description,
+            row.debit_minor / 100,
+            row.credit_minor / 100,
+            row.running_balance_minor / 100,
+            row.payment_method or "",
+        ]
+        for row in rows_from_ledger
+    ]
+    workbook = _make_medicine_workbook(
+        "Patient Credit Ledger",
+        ["Currency: SAR", f"Matching entries: {len(rows_from_ledger)}"],
+        [
+            "Entry ID", "Date", "Patient", "Transaction type", "Description",
+            "Debit (SAR)", "Credit (SAR)", "Running balance (SAR)", "Payment method",
+        ],
+        rows,
+    )
+    return _workbook_response(workbook, "skemtron-patient-credit-ledger.xlsx")
 
 
 def monthly_sales_breakdown(db: Session) -> dict:
@@ -2574,13 +3707,12 @@ def search_clinical_reference_treatments(
     user: User = Depends(require_roles("Manager", "Pharmacist")),
 ):
     normalized = normalize_diagnosis(q)
-    if len(normalized) < 2:
+    if not normalized:
         return []
-    prefix_pattern = (
-        normalized.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-    )
+    escaped = normalized.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    partial_pattern = f"%{escaped}%"
     alias_ids = db.query(ClinicalDiagnosisAlias.treatment_id).filter(
-        ClinicalDiagnosisAlias.normalized_name.like(prefix_pattern, escape="\\")
+        ClinicalDiagnosisAlias.normalized_name.like(partial_pattern, escape="\\")
     )
     query = (
         db.query(ClinicalTreatment, ClinicalReferenceBook)
@@ -2589,7 +3721,7 @@ def search_clinical_reference_treatments(
             ClinicalTreatment.verified.is_(True),
             or_(
                 ClinicalTreatment.normalized_diagnosis == normalized,
-                ClinicalTreatment.normalized_diagnosis.like(prefix_pattern, escape="\\"),
+                ClinicalTreatment.normalized_diagnosis.like(partial_pattern, escape="\\"),
                 ClinicalTreatment.id.in_(alias_ids),
             ),
         )
@@ -2930,12 +4062,13 @@ password_hasher = PasswordHasher()
 
 @app.post("/api/auth/register", status_code=status.HTTP_201_CREATED)
 def register_user(payload: RegisterUserCreate, db: Session = Depends(get_db)):
-    existing = db.query(User).filter(User.username == payload.username.strip()).first()
+    normalized_username = payload.username.strip()
+    existing = db.query(User).filter(func.lower(User.username) == normalized_username.lower()).first()
     if existing:
         raise HTTPException(status_code=409, detail="Username already exists")
 
     user = User(
-        username=payload.username.strip(),
+        username=normalized_username,
         display_name=payload.display_name.strip(),
         password_hash=password_hasher.hash(payload.password),
         is_active=True,
@@ -2961,7 +4094,8 @@ def register_user(payload: RegisterUserCreate, db: Session = Depends(get_db)):
 
 @app.post("/api/auth/login", response_model=LoginResponse)
 def login(payload: LoginCreate, db: Session = Depends(get_db)):
-    user = db.query(User).filter(User.username == payload.username.strip()).first()
+    normalized_username = payload.username.strip()
+    user = db.query(User).filter(func.lower(User.username) == normalized_username.lower()).first()
     if not user or not user.is_active:
         raise HTTPException(status_code=401, detail="Invalid username or password")
 
