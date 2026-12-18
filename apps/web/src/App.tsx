@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import AutocompleteInput, { highlightMatches } from "./AutocompleteInput";
 import MedicineCatalog from "./MedicineCatalog";
 import PurchaseOrders from "./PurchaseOrders";
 import ClinicalTreatmentReference from "./ClinicalTreatmentReference";
@@ -151,15 +152,10 @@ export default function App() {
   const [patients, setPatients] = useState<Patient[]>([]);
   const [dashboardAnalytics, setDashboardAnalytics] = useState<DashboardAnalytics | null>(null);
   const [patientSearch, setPatientSearch] = useState("");
-  const [patientSearchResults, setPatientSearchResults] = useState<Patient[]>([]);
-  const [patientSearchError, setPatientSearchError] = useState("");
-  const patientSearchRequestId = useRef(0);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [supplierSearch, setSupplierSearch] = useState("");
-  const [supplierResults, setSupplierResults] = useState<Supplier[]>([]);
-  const [supplierSearchError, setSupplierSearchError] = useState("");
   const [selectedSupplierId, setSelectedSupplierId] = useState("");
-  const supplierSearchRequestId = useRef(0);
+  const [selectedSupplierRecord, setSelectedSupplierRecord] = useState<Supplier | null>(null);
   const [showOutstandingOnly, setShowOutstandingOnly] = useState(false);
   const [supplierPayments, setSupplierPayments] = useState<SupplierPaymentRecord[]>([]);
   const [supplierPaymentForm, setSupplierPaymentForm] = useState({
@@ -380,65 +376,30 @@ export default function App() {
     }
   };
 
-  const findPatients = async (search: string) => {
-    setPatientSearch(search);
-    const requestId = ++patientSearchRequestId.current;
-    if (!search.trim()) {
-      setPatientSearchResults([]);
-      setPatientSearchError("");
-      return;
+  const searchPatients = async (query: string, signal: AbortSignal) => {
+    const response = await fetch(
+      `${API}/api/patients?search=${encodeURIComponent(query)}&limit=20`,
+      { headers: authHeaders(), signal },
+    );
+    if (response.status === 401) {
+      expireSession();
+      throw new Error("Your session expired. Sign in again.");
     }
-    setPatientSearchError("");
-    try {
-      const response = await fetch(
-        `${API}/api/patients?search=${encodeURIComponent(search.trim())}`,
-      );
-      if (!response.ok) throw new Error(`Patient search failed (${response.status})`);
-      const results: Patient[] = await response.json();
-      if (requestId === patientSearchRequestId.current) setPatientSearchResults(results);
-    } catch (reason) {
-      if (requestId === patientSearchRequestId.current) {
-        setPatientSearchResults([]);
-        setPatientSearchError(reason instanceof Error ? reason.message : "Patient search is unavailable");
-      }
-    }
+    if (!response.ok) throw new Error(`Patient search failed (${response.status})`);
+    return response.json() as Promise<Patient[]>;
   };
 
-  const findSuppliers = async (search: string) => {
-    setSupplierSearch(search);
-    const requestId = ++supplierSearchRequestId.current;
-    if (!search.trim()) {
-      setSupplierResults([]);
-      setSupplierSearchError("");
-      setSelectedSupplierId("");
-      setSupplierPaymentForm((current) => ({ ...current, supplier_id: "" }));
-      return;
+  const searchSuppliers = async (query: string, signal: AbortSignal) => {
+    const response = await fetch(
+      `${API}/api/suppliers?search=${encodeURIComponent(query)}&limit=20`,
+      { headers: authHeaders(), signal },
+    );
+    if (response.status === 401) {
+      expireSession();
+      throw new Error("Your session expired. Sign in again.");
     }
-    setSupplierSearchError("");
-    try {
-      const response = await fetch(
-        `${API}/api/suppliers?search=${encodeURIComponent(search.trim())}`,
-      );
-      if (requestId !== supplierSearchRequestId.current) return;
-      if (response.ok) {
-        const results: Supplier[] = await response.json();
-        setSupplierResults(results);
-        const supplierId = results.length === 1 ? results[0].id : "";
-        setSelectedSupplierId(supplierId);
-        setSupplierPaymentForm((current) => ({ ...current, supplier_id: supplierId }));
-      } else {
-        setSupplierSearchError("Unable to search suppliers. Please try again.");
-        setSupplierResults([]);
-        setSelectedSupplierId("");
-        setSupplierPaymentForm((current) => ({ ...current, supplier_id: "" }));
-      }
-    } catch {
-      if (requestId !== supplierSearchRequestId.current) return;
-      setSupplierSearchError("Supplier search is unavailable. Check the system connection and retry.");
-      setSupplierResults([]);
-      setSelectedSupplierId("");
-      setSupplierPaymentForm((current) => ({ ...current, supplier_id: "" }));
-    }
+    if (!response.ok) throw new Error(`Supplier search failed (${response.status})`);
+    return response.json() as Promise<Supplier[]>;
   };
 
   useEffect(() => {
@@ -771,7 +732,7 @@ export default function App() {
     .filter((payment) => !selectedSupplierId || payment.supplier_id === selectedSupplierId)
     .filter((payment) => !showOutstandingOnly || payment.outstanding_minor > 0);
   const selectedSupplier =
-    supplierResults.find((supplier) => supplier.id === selectedSupplierId) ??
+    selectedSupplierRecord?.id === selectedSupplierId ? selectedSupplierRecord :
     suppliers.find((supplier) => supplier.id === selectedSupplierId);
   const monthlySales = dashboardAnalytics?.monthly_sales ?? [];
   const analyticsTotals = dashboardAnalytics?.totals_by_method ?? {
@@ -831,32 +792,26 @@ export default function App() {
         {active === "Dashboard" && (
           <section>
             <div className="patient-finder dashboard-finder">
-              <h3>Find patient</h3>
-              <input
-                type="search"
+              <AutocompleteInput<Patient>
+                label="Find patient"
                 value={patientSearch}
-                onChange={(event) => findPatients(event.target.value)}
                 placeholder="Search by mobile number, series code, or full name"
+                search={searchPatients}
+                getKey={(patient) => patient.id}
+                getLabel={(patient) => patient.full_name}
+                onChange={setPatientSearch}
+                onSelect={(patient) => {
+                  setPatientSearch(patient.full_name);
+                  setActive("Patients");
+                }}
+                renderOption={(patient, query) => (
+                  <>
+                    <strong>{highlightMatches(patient.full_name, query)}</strong>
+                    <span>{highlightMatches(patient.code, query)}</span>
+                    <span>{patient.phone || "No phone"} | {patient.primary_language}</span>
+                  </>
+                )}
               />
-              {patientSearch && (
-                <div className="finder-results">
-                  {patientSearchResults.map((patient) => (
-                    <button
-                      type="button"
-                      key={patient.id}
-                      onClick={() => setActive("Patients")}
-                    >
-                      <strong>{patient.full_name}</strong>
-                      <span>{patient.code}</span>
-                      <span>{patient.phone || "No phone"} | {patient.primary_language}</span>
-                    </button>
-                  ))}
-                  {patientSearchError && <p className="empty" role="alert">{patientSearchError}</p>}
-                  {!patientSearchError && patientSearchResults.length === 0 && (
-                    <p className="empty">No matching patient</p>
-                  )}
-                </div>
-              )}
             </div>
             <div className="cards">
               <article><span>Patients</span><strong>{patients.length}</strong></article>
@@ -867,6 +822,7 @@ export default function App() {
                 className="outstanding-summary"
                 onClick={() => {
                   setSelectedSupplierId("");
+                  setSelectedSupplierRecord(null);
                   setShowOutstandingOnly(true);
                   setActive("Suppliers");
                 }}
@@ -934,27 +890,24 @@ export default function App() {
           <div className="patient-section">
             <div className="patient-left-column">
               <div className="patient-finder patient-finder-left">
-                <h3><span aria-hidden="true">⌕</span> Find patient</h3>
-                <input
-                  type="search"
+                <AutocompleteInput<Patient>
+                  label="Find patient"
                   value={patientSearch}
-                  onChange={(event) => findPatients(event.target.value)}
                   placeholder="Code, full name, or mobile number"
+                  search={searchPatients}
+                  getKey={(patient) => patient.id}
+                  getLabel={(patient) => patient.full_name}
+                  onChange={setPatientSearch}
+                  onSelect={(patient) => setPatientSearch(patient.full_name)}
+                  renderOption={(patient, query) => (
+                    <>
+                      <strong>{highlightMatches(patient.full_name, query)}</strong>
+                      <span>Code: {highlightMatches(patient.code, query)}</span>
+                      <span>Phone: {patient.phone || "Not provided"}</span>
+                      <span>Language: {patient.primary_language}</span>
+                    </>
+                  )}
                 />
-                {patientSearch && (
-                  <div className="finder-results">
-                    {patientSearchResults.map((patient) => (
-                      <article key={patient.id}>
-                        <strong>{patient.full_name}</strong>
-                        <span>Code: {patient.code}</span>
-                        <span>Phone: {patient.phone || "Not provided"}</span>
-                        <span>Language: {patient.primary_language}</span>
-                      </article>
-                    ))}
-                    {patientSearchError && <p className="empty" role="alert">{patientSearchError}</p>}
-                    {!patientSearchError && patientSearchResults.length === 0 && <p className="empty">No matching patient</p>}
-                  </div>
-                )}
               </div>
 
               <form className="card-form patient-registration" onSubmit={registerPatient}>
@@ -1003,36 +956,34 @@ export default function App() {
         {active === "Suppliers" && (
           <div className="supplier-section">
             <div className="supplier-finder patient-finder">
-              <h3>Find supplier</h3>
-              <input
-                type="search"
+              <AutocompleteInput<Supplier>
+                label="Find supplier"
                 value={supplierSearch}
-                onChange={(event) => findSuppliers(event.target.value)}
                 placeholder="Name, supplier code, VAT number, or phone"
+                search={searchSuppliers}
+                getKey={(supplier) => supplier.id}
+                getLabel={(supplier) => supplier.name}
+                onChange={(value) => {
+                  setSupplierSearch(value);
+                  setSelectedSupplierId("");
+                  setSelectedSupplierRecord(null);
+                  setSupplierPaymentForm((current) => ({ ...current, supplier_id: "" }));
+                }}
+                onSelect={(supplier) => {
+                  setSupplierSearch(supplier.name);
+                  setSelectedSupplierId(supplier.id);
+                  setSelectedSupplierRecord(supplier);
+                  setSupplierPaymentForm((current) => ({ ...current, supplier_id: supplier.id }));
+                }}
+                renderOption={(supplier, query) => (
+                  <>
+                    <strong>{highlightMatches(supplier.name, query)}</strong>
+                    <span>{highlightMatches(supplier.code, query)} | VAT: {supplier.vat_number || "Not provided"}</span>
+                    <span>Phone: {supplier.phone || "-"} | {supplier.phone_secondary || "-"}</span>
+                    <span>Representative: {supplier.representative_name || "-"} | {supplier.representative_phone || "-"}</span>
+                  </>
+                )}
               />
-              {supplierSearch && (
-                <div className="finder-results">
-                  {supplierResults.map((supplier) => (
-                    <button
-                      type="button"
-                      className={selectedSupplierId === supplier.id ? "supplier-search-result selected" : "supplier-search-result"}
-                      aria-pressed={selectedSupplierId === supplier.id}
-                      key={supplier.id}
-                      onClick={() => {
-                        setSelectedSupplierId(supplier.id);
-                        setSupplierPaymentForm((current) => ({ ...current, supplier_id: supplier.id }));
-                      }}
-                    >
-                      <strong>{supplier.name}</strong>
-                      <span>{supplier.code} | VAT: {supplier.vat_number || "Not provided"}</span>
-                      <span>Phone: {supplier.phone || "-"} | {supplier.phone_secondary || "-"}</span>
-                      <span>Representative: {supplier.representative_name || "-"} | {supplier.representative_phone || "-"}</span>
-                    </button>
-                  ))}
-                  {supplierSearchError && <p className="search-error">{supplierSearchError}</p>}
-                  {!supplierSearchError && supplierResults.length === 0 && <p className="empty">No matching supplier</p>}
-                </div>
-              )}
               {selectedSupplier && (
                 <p className="selected-supplier-note">
                   Showing payment records for <strong>{selectedSupplier.name}</strong>

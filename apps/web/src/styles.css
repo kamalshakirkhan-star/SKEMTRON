@@ -1755,6 +1755,115 @@ input, select, button {
   }
 }
 
+.autocomplete-input {
+  position: relative;
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.autocomplete-input > label {
+  display: block;
+}
+
+.autocomplete-options {
+  position: absolute;
+  z-index: 40;
+  top: calc(100% + 3px);
+  right: 0;
+  left: 0;
+  display: grid;
+  max-height: min(280px, 42vh);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 4px;
+  border: 1px solid #cadad2;
+  border-radius: 9px;
+  background: #fff;
+  box-shadow: 0 12px 28px rgba(18, 55, 42, .17);
+}
+
+.autocomplete-input .autocomplete-option {
+  display: grid;
+  gap: 3px;
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  padding: 7px 9px;
+  border: 0;
+  border-bottom: 1px solid #edf2ef;
+  border-radius: 5px;
+  color: #153c3a;
+  background: #fff;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.autocomplete-input .autocomplete-option:last-child {
+  border-bottom: 0;
+}
+
+.autocomplete-input .autocomplete-option:hover,
+.autocomplete-input .autocomplete-option:focus-visible,
+.autocomplete-input .autocomplete-option.active {
+  outline: 0;
+  background: #edf7f2;
+}
+
+.autocomplete-option > span,
+.autocomplete-option small {
+  min-width: 0;
+  color: #668076;
+  font-size: 11px;
+  font-weight: 450;
+  overflow-wrap: anywhere;
+}
+
+.autocomplete-option mark {
+  padding: 0;
+  border-radius: 2px;
+  color: inherit;
+  background: #ffe69a;
+}
+
+.autocomplete-state {
+  padding: 9px 10px;
+  color: #668076;
+  font-size: 12px;
+}
+
+.autocomplete-state.error {
+  color: #a33b2d;
+}
+
+.medicine-selected-record {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 8px 0;
+  padding: 8px 10px;
+  border: 1px solid #d6e3dc;
+  border-radius: 8px;
+  background: #f7fbf9;
+  font-size: 12px;
+}
+
+.medicine-selected-record span {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+}
+
+.medicine-selected-record small {
+  color: #668076;
+}
+
+.medicine-directory .medicine-directory-search .autocomplete-options {
+  max-height: 220px;
+}
+
 .purchase-order-module .secondary-button {
   color: #1d5a43;
   background: #fff;

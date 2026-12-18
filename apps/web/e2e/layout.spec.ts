@@ -72,7 +72,7 @@ test("key modules fit desktop and responsive window widths", async ({ page }) =>
   await expect(page.locator(".topbar h2")).toHaveText("Management overview");
   const patientSearch = page.getByPlaceholder("Search by mobile number, series code, or full name");
   await patientSearch.fill("P");
-  await expect(page.locator(".dashboard-finder .finder-results button").first()).toBeVisible();
+  await expect(page.locator(".dashboard-finder .autocomplete-option").first()).toBeVisible();
   await patientSearch.fill("");
 
   for (const width of [1366, 800, 390]) {
@@ -149,13 +149,56 @@ test("supplier search results can be selected to filter payment history", async 
 
   await page.goto("/");
   await page.getByRole("button", { name: "Suppliers", exact: true }).click();
-  await page.getByPlaceholder("Name, supplier code, VAT number, or phone").fill("Zahra");
-  const result = page.getByRole("button", { name: /Al Zahra Medical Supplies/ });
+  await page.getByPlaceholder("Name, supplier code, VAT number, or phone").fill("A");
+  const result = page.getByRole("option", { name: /Al Zahra Medical Supplies/ });
   await expect(result).toBeVisible();
   await result.click();
 
-  await expect(result).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator(".selected-supplier-note")).toContainText("Al Zahra Medical Supplies");
   await expect(page.getByRole("heading", { name: "Al Zahra Medical Supplies · payments" })).toBeVisible();
+});
+
+test("patient autocomplete starts on the first character and supports keyboard selection", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("skemtron_token", "patient-autocomplete-test-token"));
+  const patients = [
+    { id: "p1", code: "AB001", full_name: "Abdul Rahman", phone: "0555000001", primary_language: "English", marketing_consent: false },
+    { id: "p2", code: "AB002", full_name: "Abdul Kareem", phone: "0555000002", primary_language: "English", marketing_consent: false },
+  ];
+  await page.route("**/api/**", async (route) => {
+    const url = new URL(route.request().url());
+    let payload: unknown = [];
+    if (url.pathname === "/api/auth/me") payload = { username: "test-user" };
+    if (url.pathname.endsWith("/health")) payload = { status: "ok" };
+    if (url.pathname === "/api/patients") payload = patients;
+    if (url.pathname.endsWith("/supplier-payments")) {
+      payload = { totals: { paid_minor: 0, outstanding_minor: 0 }, suppliers: [] };
+    }
+    if (url.pathname.endsWith("/analytics/dashboard")) {
+      payload = {
+        patient_language_counts: {},
+        monthly_sales: [],
+        totals_by_method: { cash_minor: 0, atm_minor: 0, credit_minor: 0, total_minor: 0 },
+        average_monthly_minor: 0,
+        projections: {
+          basis_months: 3,
+          conservative_minor: 0,
+          expected_minor: 0,
+          optimistic_minor: 0,
+        },
+      };
+    }
+    await route.fulfill({ json: payload });
+  });
+
+  await page.goto("/");
+  const search = page.getByPlaceholder("Search by mobile number, series code, or full name");
+  await search.fill("A");
+  const firstResult = page.getByRole("option", { name: /Abdul Rahman/ });
+  await expect(firstResult).toBeVisible();
+  await search.press("ArrowDown");
+  await search.press("Enter");
+  await expect(page.locator(".topbar h2")).toHaveText("Patients");
+  await expect(page.getByPlaceholder("Code, full name, or mobile number")).toHaveValue("Abdul Kareem");
 });
 
 test("expired saved token returns the user to sign in", async ({ page }) => {

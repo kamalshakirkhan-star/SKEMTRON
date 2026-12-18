@@ -1,5 +1,6 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import API from "./api";
+import AutocompleteInput, { highlightMatches } from "./AutocompleteInput";
 
 type Book = {
   id: string;
@@ -122,7 +123,6 @@ export default function ClinicalTreatmentReference({
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("all");
   const [results, setResults] = useState<Treatment[]>([]);
-  const [suggestions, setSuggestions] = useState<Treatment[]>([]);
   const [books, setBooks] = useState<Book[]>([]);
   const [selectedBookId, setSelectedBookId] = useState("");
   const [reviewStatus, setReviewStatus] = useState("draft");
@@ -205,27 +205,6 @@ export default function ClinicalTreatmentReference({
     return () => window.clearInterval(timer);
   }, [books]);
 
-  useEffect(() => {
-    if (!query.trim()) {
-      setSuggestions([]);
-      return;
-    }
-    let active = true;
-    const timer = window.setTimeout(() => {
-      request(`/api/clinical-reference/search?q=${encodeURIComponent(query.trim())}&category=${category}`)
-        .then((rows) => {
-          if (active) setSuggestions(rows);
-        })
-        .catch((reason) => {
-          if (active) setError(reason.message);
-        });
-    }, 180);
-    return () => {
-      active = false;
-      window.clearTimeout(timer);
-    };
-  }, [query, category]);
-
   async function performSearch(term: string) {
     setError("");
     setMessage("");
@@ -239,7 +218,6 @@ export default function ClinicalTreatmentReference({
         `/api/clinical-reference/search?q=${encodeURIComponent(term.trim())}&category=${category}`,
       );
       setResults(rows);
-      setSuggestions([]);
       if (!rows.length) setMessage("No treatment regimen found in uploaded references.");
     } catch (reason) {
       setError((reason as Error).message);
@@ -250,6 +228,12 @@ export default function ClinicalTreatmentReference({
     event?.preventDefault();
     await performSearch(query);
   }
+
+  const searchTreatments = async (term: string, signal: AbortSignal) =>
+    request(
+      `/api/clinical-reference/search?q=${encodeURIComponent(term)}&category=${category}`,
+      { signal },
+    ) as Promise<Treatment[]>;
 
   async function uploadBook(event: FormEvent) {
     event.preventDefault();
@@ -427,46 +411,43 @@ export default function ClinicalTreatmentReference({
   }
 
   const selectedBook = books.find((book) => book.id === selectedBookId);
-  const uniqueSuggestions = Array.from(
-    new Map(suggestions.map((item) => [item.diagnosis, item])).values(),
-  ).slice(0, 8);
-
   return (
     <section className="clinical-reference">
       <div className="clinical-reference-search card-form">
         <p className="eyebrow dark">Local clinical library</p>
         <h3>Search verified treatment references</h3>
         <form onSubmit={search}>
-          <label className="clinical-diagnosis-field">
-            Diagnosis
-            <input
-              ref={searchRef}
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Escape") setSuggestions([]);
-              }}
-              placeholder="Enter a diagnosis, synonym, or abbreviation"
-              autoComplete="off"
-            />
-            {uniqueSuggestions.length > 0 && (
-              <div className="clinical-suggestions" role="listbox">
-                {uniqueSuggestions.map((suggestion) => (
-                  <button
-                    type="button"
-                    key={suggestion.id}
-                    onClick={() => {
-                      setQuery(suggestion.diagnosis);
-                      setSuggestions([]);
-                      performSearch(suggestion.diagnosis);
-                    }}
-                  >
-                    {suggestion.diagnosis}
-                  </button>
-                ))}
-              </div>
+          <AutocompleteInput<Treatment>
+            label="Diagnosis"
+            className="clinical-diagnosis-field"
+            inputRef={searchRef}
+            value={query}
+            placeholder="Enter a diagnosis, synonym, or abbreviation"
+            searchKey={category}
+            search={searchTreatments}
+            getKey={(treatment) => treatment.id}
+            getLabel={(treatment) => treatment.diagnosis}
+            onChange={setQuery}
+            onSelect={(treatment) => {
+              setQuery(treatment.diagnosis);
+              void performSearch(treatment.diagnosis);
+            }}
+            renderOption={(treatment, term) => (
+              <>
+                <strong>{highlightMatches(treatment.diagnosis, term)}</strong>
+                <span>
+                  {[
+                    treatment.generic_name,
+                    treatment.brand_name,
+                    treatment.strength,
+                    treatment.patient_category,
+                  ].filter(Boolean).join(" · ").split(/(\s+)/).map((part, index) => (
+                    <span key={`${part}-${index}`}>{highlightMatches(part, term)}</span>
+                  ))}
+                </span>
+              </>
             )}
-          </label>
+          />
           <label>
             Patient category
             <select value={category} onChange={(event) => setCategory(event.target.value)}>

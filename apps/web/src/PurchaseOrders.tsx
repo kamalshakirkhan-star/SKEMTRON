@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { saveWorkbook } from "./saveWorkbook";
 import API from "./api";
+import AutocompleteInput, { highlightMatches } from "./AutocompleteInput";
 
 type Medicine = {
   id: string;
@@ -42,8 +43,6 @@ async function errorMessage(response: Response) {
 
 export default function PurchaseOrders({ token, onUnauthorized }: Props) {
   const [query, setQuery] = useState("");
-  const [matches, setMatches] = useState<Medicine[]>([]);
-  const [activeMatch, setActiveMatch] = useState(0);
   const [selectedMedicine, setSelectedMedicine] = useState<Medicine | null>(null);
   const [packs, setPacks] = useState("1");
   const [lines, setLines] = useState<OrderLine[]>([]);
@@ -56,7 +55,6 @@ export default function PurchaseOrders({ token, onUnauthorized }: Props) {
   const [saving, setSaving] = useState(false);
   const medicineInput = useRef<HTMLInputElement>(null);
   const packsInput = useRef<HTMLInputElement>(null);
-  const requestId = useRef(0);
 
   const headers = (json = false) => ({
     Authorization: `Bearer ${token}`,
@@ -81,43 +79,23 @@ export default function PurchaseOrders({ token, onUnauthorized }: Props) {
     void loadOrders();
   }, []);
 
-  useEffect(() => {
-    const request = ++requestId.current;
-    if (!query.trim() || selectedMedicine) {
-      setMatches([]);
-      setActiveMatch(0);
-      return;
-    }
-    const timer = window.setTimeout(async () => {
-      try {
-        const response = await fetch(
-          `${API}/api/medicines?search=${encodeURIComponent(query.trim())}&limit=50`,
-          { headers: headers() },
-        );
-        if (request !== requestId.current) return;
-        if (response.status === 401) {
-          onUnauthorized();
-          return;
-        }
-        if (!response.ok) throw new Error(await errorMessage(response));
-        setMatches(await response.json());
-        setActiveMatch(0);
-        setError("");
-      } catch (reason) {
-        if (request === requestId.current) {
-          setMatches([]);
-          setError(reason instanceof Error ? reason.message : "Medicine search failed");
-        }
-      }
-    }, 140);
-    return () => window.clearTimeout(timer);
-  }, [query, selectedMedicine, token]);
-
   const chooseMedicine = (medicine: Medicine) => {
     setSelectedMedicine(medicine);
     setQuery(medicine.brand_name);
-    setMatches([]);
     window.setTimeout(() => packsInput.current?.focus(), 0);
+  };
+
+  const searchMedicines = async (term: string, signal: AbortSignal) => {
+    const response = await fetch(
+      `${API}/api/medicines?search=${encodeURIComponent(term)}&limit=20`,
+      { headers: headers(), signal },
+    );
+    if (response.status === 401) {
+      onUnauthorized();
+      throw new Error("Your session expired. Sign in again.");
+    }
+    if (!response.ok) throw new Error(await errorMessage(response));
+    return response.json() as Promise<Medicine[]>;
   };
 
   const clearDraft = (confirm = true) => {
@@ -308,62 +286,41 @@ export default function PurchaseOrders({ token, onUnauthorized }: Props) {
             addSelectedMedicine();
           }}
         >
-          <label>
-            Find medicine
-            <input
-              ref={medicineInput}
-              role="combobox"
-              aria-label="Find medicine"
-              aria-autocomplete="list"
-              aria-expanded={matches.length > 0}
-              aria-controls="medicine-search-results"
-              aria-activedescendant={matches[activeMatch] ? `medicine-option-${matches[activeMatch].id}` : undefined}
-              autoComplete="off"
-              placeholder="Brand, generic, ingredient, or medicine name"
-              value={query}
-              onChange={(event) => {
-                setSelectedMedicine(null);
-                setQuery(event.target.value);
-              }}
-              onKeyDown={(event) => {
-                if (event.key === "ArrowDown" && matches.length) {
-                  event.preventDefault();
-                  setActiveMatch((index) => (index + 1) % matches.length);
-                } else if (event.key === "ArrowUp" && matches.length) {
-                  event.preventDefault();
-                  setActiveMatch((index) => (index - 1 + matches.length) % matches.length);
-                } else if (event.key === "Enter" && matches.length) {
-                  event.preventDefault();
-                  chooseMedicine(matches[activeMatch]);
-                } else if (event.key === "Escape") {
-                  setMatches([]);
-                }
-              }}
-            />
-            {matches.length > 0 && (
-              <div id="medicine-search-results" className="medicine-search-results" role="listbox">
-                {matches.map((medicine, index) => (
-                  <div
-                    id={`medicine-option-${medicine.id}`}
-                    key={medicine.id}
-                    role="option"
-                    aria-selected={activeMatch === index}
-                    className={activeMatch === index ? "medicine-option active" : "medicine-option"}
-                    onMouseDown={(event) => event.preventDefault()}
-                    onClick={() => chooseMedicine(medicine)}
-                  >
-                    <strong>{medicine.brand_name}</strong>
-                    <span>
-                      {[medicine.generic_name, medicine.active_ingredient, medicine.strength, medicine.dosage_form]
-                        .filter(Boolean)
-                        .join(" | ")}
+          <AutocompleteInput<Medicine>
+            label="Find medicine"
+            inputRef={medicineInput}
+            className="purchase-medicine-autocomplete"
+            value={query}
+            placeholder="Brand, generic, ingredient, or medicine name"
+            optionClassName="medicine-option"
+            search={searchMedicines}
+            getKey={(medicine) => medicine.id}
+            getLabel={(medicine) => medicine.brand_name}
+            onChange={(value) => {
+              setSelectedMedicine(null);
+              setQuery(value);
+            }}
+            onSelect={chooseMedicine}
+            renderOption={(medicine, term) => {
+              const details = [
+                medicine.generic_name,
+                medicine.active_ingredient,
+                medicine.strength,
+                medicine.dosage_form,
+              ].filter((detail): detail is string => Boolean(detail));
+              return (
+                <>
+                  <strong>{highlightMatches(medicine.brand_name, term)}</strong>
+                  <span>{details.map((detail, index) => (
+                    <span key={`${detail}-${index}`}>
+                      {index > 0 && " | "}{highlightMatches(detail, term)}
                     </span>
-                    {medicine.pack_size && <small>Pack: {medicine.pack_size}</small>}
-                  </div>
-                ))}
-              </div>
-            )}
-          </label>
+                  ))}</span>
+                  {medicine.pack_size && <small>Pack: {highlightMatches(medicine.pack_size, term)}</small>}
+                </>
+              );
+            }}
+          />
           <label>
             Number of Packs
             <input

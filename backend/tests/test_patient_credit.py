@@ -316,11 +316,21 @@ def test_credit_patient_and_medicine_search_are_reused():
     ).json()
     medicine_matches = client.get(
         "/api/medicines",
-        params={"search": medicines[0]["generic_name"], "limit": 20},
+        params={"search": "Credit 10", "limit": 20},
+    ).json()
+    one_character_medicine_matches = client.get(
+        "/api/medicines",
+        params={"search": "C", "limit": 20},
+    ).json()
+    fuzzy_medicine_matches = client.get(
+        "/api/medicines",
+        params={"search": "Credut", "limit": 20},
     ).json()
 
     assert any(item["id"] == patient["id"] for item in patient_matches)
     assert any(item["id"] == medicines[0]["id"] for item in medicine_matches)
+    assert any(item["id"] == medicines[0]["id"] for item in one_character_medicine_matches)
+    assert any(item["id"] == medicines[0]["id"] for item in fuzzy_medicine_matches)
 
     count = client.get("/api/medicines/count")
     assert count.status_code == 200

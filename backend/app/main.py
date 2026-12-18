@@ -1,6 +1,7 @@
 from pathlib import Path
 from datetime import date, datetime, time, timedelta, timezone
 from functools import lru_cache
+from difflib import SequenceMatcher
 from io import BytesIO
 import hashlib
 import json
@@ -160,6 +161,43 @@ def partial_search_condition(
             )
         conditions.append(or_(*matches))
     return and_(*conditions) if conditions else None
+
+
+def fuzzy_medicine_search(db: Session, search: str, limit: int, offset: int) -> list[Medicine]:
+    terms = [term.casefold() for term in search.split() if len(term) >= 3]
+    if not terms or len(terms) != len(search.split()) or offset:
+        return []
+
+    ranked: list[tuple[float, Medicine]] = []
+    for medicine in db.query(Medicine).all():
+        fields = [
+            medicine.brand_name,
+            medicine.generic_name,
+            medicine.active_ingredient,
+            medicine.strength,
+            medicine.dosage_form,
+            medicine.pack_size,
+            medicine.manufacturer,
+        ]
+        values = [value.casefold() for value in fields if value]
+        words = [word for value in values for word in re.findall(r"[a-z0-9]+", value)]
+        scores: list[float] = []
+        for term in terms:
+            if any(term in value for value in values):
+                scores.append(1.0)
+                continue
+            if term.isdigit():
+                scores.append(0.0)
+                continue
+            scores.append(max(
+                (SequenceMatcher(None, term, word).ratio() for word in words),
+                default=0.0,
+            ))
+        if scores and min(scores) >= 0.72:
+            ranked.append((sum(scores) / len(scores), medicine))
+
+    ranked.sort(key=lambda result: (-result[0], result[1].brand_name.casefold(), str(result[1].id)))
+    return [medicine for _, medicine in ranked[offset:offset + limit]]
 
 if os.getenv("SKEMTRON_TESSERACT_CMD"):
     pytesseract.pytesseract.tesseract_cmd = os.environ["SKEMTRON_TESSERACT_CMD"]
@@ -625,19 +663,24 @@ def list_medicines(
 ):
     query = db.query(Medicine)
     if search and search.strip():
-        term = search.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        pattern = f"%{term}%"
-        query = query.filter(
-            or_(
-                Medicine.brand_name.ilike(pattern, escape="\\"),
-                Medicine.generic_name.ilike(pattern, escape="\\"),
-                Medicine.active_ingredient.ilike(pattern, escape="\\"),
-                Medicine.strength.ilike(pattern, escape="\\"),
-                Medicine.dosage_form.ilike(pattern, escape="\\"),
-                Medicine.pack_size.ilike(pattern, escape="\\"),
-                Medicine.manufacturer.ilike(pattern, escape="\\"),
-            )
+        condition = partial_search_condition(
+            search,
+            (
+                Medicine.brand_name,
+                Medicine.generic_name,
+                Medicine.active_ingredient,
+                Medicine.strength,
+                Medicine.dosage_form,
+                Medicine.pack_size,
+                Medicine.manufacturer,
+            ),
         )
+        if condition is not None:
+            query = query.filter(condition)
+        rows = query.order_by(Medicine.brand_name.asc()).offset(offset).limit(limit).all()
+        if not rows and offset == 0:
+            return fuzzy_medicine_search(db, search.strip(), limit, offset)
+        return rows
     return query.order_by(Medicine.brand_name.asc()).offset(offset).limit(limit).all()
 
 
@@ -1672,15 +1715,11 @@ def search_patient_credit_patients(
 ):
     query = db.query(Patient)
     if search and search.strip():
-        term = search.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        pattern = f"%{term}%"
-        query = query.filter(
-            or_(
-                Patient.full_name.ilike(pattern, escape="\\"),
-                Patient.code.ilike(pattern, escape="\\"),
-                Patient.phone.ilike(pattern, escape="\\"),
-            )
+        condition = partial_search_condition(
+            search, (Patient.full_name, Patient.code), (Patient.phone,)
         )
+        if condition is not None:
+            query = query.filter(condition)
     patients = query.order_by(Patient.full_name.asc()).limit(limit).all()
     if not patients:
         return []
@@ -1802,18 +1841,21 @@ def list_patient_credit_sales(
         .join(Patient, Patient.id == PatientCreditTransaction.patient_id)
     )
     if search and search.strip():
-        term = search.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        pattern = f"%{term}%"
+        patient_condition = partial_search_condition(
+            search, (Patient.full_name, Patient.code), (Patient.phone,)
+        )
+        transaction_condition = partial_search_condition(
+            search, (PatientCreditTransaction.transaction_number,)
+        )
+        item_condition = partial_search_condition(search, (PatientCreditItem.description,))
         matching_transactions = (
             db.query(PatientCreditItem.credit_transaction_id)
-            .filter(PatientCreditItem.description.ilike(pattern, escape="\\"))
+            .filter(item_condition)
         )
         query = query.filter(
             or_(
-                PatientCreditTransaction.transaction_number.ilike(pattern, escape="\\"),
-                Patient.full_name.ilike(pattern, escape="\\"),
-                Patient.phone.ilike(pattern, escape="\\"),
-                Patient.code.ilike(pattern, escape="\\"),
+                patient_condition,
+                transaction_condition,
                 PatientCreditTransaction.id.in_(matching_transactions),
             )
         )
@@ -2226,16 +2268,18 @@ def patient_credit_ledger_query(
             ledger.c.created_at < datetime.combine(date_to + timedelta(days=1), time.min)
         )
     if search and search.strip():
-        term = search.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        pattern = f"%{term}%"
+        condition = partial_search_condition(
+            search,
+            (
+                Patient.full_name,
+                Patient.code,
+                ledger.c.entry_number,
+                ledger.c.description,
+            ),
+            (Patient.phone,),
+        )
         query = query.filter(
-            or_(
-                Patient.full_name.ilike(pattern, escape="\\"),
-                Patient.code.ilike(pattern, escape="\\"),
-                Patient.phone.ilike(pattern, escape="\\"),
-                ledger.c.entry_number.ilike(pattern, escape="\\"),
-                ledger.c.description.ilike(pattern, escape="\\"),
-            )
+            condition
         )
     return query.order_by(ledger.c.created_at.desc(), ledger.c.id.desc())
 

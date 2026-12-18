@@ -67,6 +67,14 @@ async function mockApplicationApi(page: import("@playwright/test").Page) {
       };
     } else if (url.pathname === "/api/credit/patients" && method === "GET") {
       response = [patient];
+    } else if (url.pathname === `/api/credit/patients/${patient.id}` && method === "GET") {
+      response = {
+        patient,
+        total_credit_minor: 0,
+        total_paid_minor: 0,
+        outstanding_minor: 0,
+        transactions: [],
+      };
     } else if (url.pathname === "/api/credit/sales" && method === "POST") {
       createdTransaction = {
         id: "bb0393e2-63d8-4ed1-82fb-8331e8057397",
@@ -112,10 +120,10 @@ test("patient credit sale selects existing records, calculates and saves one tra
   await page.goto("/");
   await page.getByRole("button", { name: "Patient Credit Management" }).click();
 
-  await page.getByLabel("Search existing patient").fill("Credit Test");
-  await page.getByRole("button", { name: /Credit Test Patient/ }).click();
+  await page.getByLabel("Search existing patient").fill("C");
+  await page.getByRole("option", { name: /Credit Test Patient/ }).click();
   const medicineSearch = page.getByLabel("Search medicine database");
-  await medicineSearch.fill("paracetamol");
+  await medicineSearch.fill("T");
   const medicineOption = page.getByRole("option", { name: /Test Paracetamol/ });
   await expect(medicineOption).toBeVisible();
   const [searchBounds, optionBounds] = await Promise.all([
@@ -134,6 +142,12 @@ test("patient credit sale selects existing records, calculates and saves one tra
   await expect(page.locator(".credit-sale-table tfoot")).toContainText("SAR 12.50");
   await page.getByRole("button", { name: "Save credit sale" }).click();
   await expect(page.getByRole("status")).toContainText("PCS-20261218-ABCDEF0123");
+
+  await page.getByRole("button", { name: "Pay Credit" }).click();
+  const paymentPatientSearch = page.getByLabel("Find patient to receive payment");
+  await paymentPatientSearch.fill("C");
+  await page.getByRole("option", { name: /Credit Test Patient/ }).click();
+  await expect(page.locator(".credit-patient-balance")).toContainText("Credit Test Patient");
 });
 
 test("credit register and ledger search automatically after one word", async ({ page }) => {
@@ -189,4 +203,11 @@ test("global shell fits desktop widths and medicines no longer shows the full ca
 
   await expect(page.getByRole("button", { name: "POS", exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Accounting", exact: true })).toHaveCount(0);
+
+  const medicineDirectorySearch = page.getByLabel("Search medicines");
+  await medicineDirectorySearch.fill("T");
+  const directoryOption = page.getByRole("option", { name: /Test Paracetamol/ });
+  await expect(directoryOption).toBeVisible();
+  await directoryOption.click();
+  await expect(page.locator(".medicine-selected-record")).toContainText("Test Paracetamol");
 });

@@ -3,6 +3,7 @@ import { createExtractorFromData } from "node-unrar-js/esm/index.esm.js";
 import rarWasmUrl from "node-unrar-js/esm/js/unrar.wasm?url";
 import { saveWorkbook } from "./saveWorkbook";
 import API from "./api";
+import AutocompleteInput, { highlightMatches } from "./AutocompleteInput";
 
 type Medicine = {
   id: string;
@@ -105,9 +106,9 @@ async function extractRar(file: File): Promise<File[]> {
 }
 
 export default function MedicineCatalog({ token, onUnauthorized }: Props) {
-  const [medicines, setMedicines] = useState<Medicine[]>([]);
   const [medicineCount, setMedicineCount] = useState(0);
   const [search, setSearch] = useState("");
+  const [selectedDirectoryMedicine, setSelectedDirectoryMedicine] = useState<Medicine | null>(null);
   const [form, setForm] = useState<MedicineFields>(blankMedicine);
   const [editingId, setEditingId] = useState("");
   const [files, setFiles] = useState<File[]>([]);
@@ -117,7 +118,6 @@ export default function MedicineCatalog({ token, onUnauthorized }: Props) {
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [dragging, setDragging] = useState(false);
-  const searchRequestId = useRef(0);
   const fileInput = useRef<HTMLInputElement>(null);
 
   const authHeaders = (json = false) => ({
@@ -143,36 +143,6 @@ export default function MedicineCatalog({ token, onUnauthorized }: Props) {
     }
   };
 
-  const loadMedicines = async (term = search) => {
-    const requestId = ++searchRequestId.current;
-    if (!term.trim()) {
-      setMedicines([]);
-      return;
-    }
-    try {
-      const response = await fetch(
-        `${API}/api/medicines?search=${encodeURIComponent(term.trim())}&limit=20`,
-        { headers: authHeaders() },
-      );
-      if (requestId !== searchRequestId.current) return;
-      if (response.status === 401) {
-        onUnauthorized();
-        return;
-      }
-      if (!response.ok) throw new Error(await errorMessage(response));
-      setMedicines(await response.json());
-    } catch (reason) {
-      if (requestId === searchRequestId.current) {
-        setError(reason instanceof Error ? reason.message : "Unable to load medicines");
-      }
-    }
-  };
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => void loadMedicines(search), search ? 120 : 0);
-    return () => window.clearTimeout(timer);
-  }, [search, token]);
-
   useEffect(() => {
     void loadMedicineCount();
   }, [token]);
@@ -180,6 +150,35 @@ export default function MedicineCatalog({ token, onUnauthorized }: Props) {
   const resetForm = () => {
     setForm(blankMedicine);
     setEditingId("");
+    setSelectedDirectoryMedicine(null);
+    setSearch("");
+  };
+
+  const searchMedicines = async (term: string, signal: AbortSignal) => {
+    const response = await fetch(
+      `${API}/api/medicines?search=${encodeURIComponent(term)}&limit=20`,
+      { headers: authHeaders(), signal },
+    );
+    if (response.status === 401) {
+      onUnauthorized();
+      throw new Error("Your session expired. Sign in again.");
+    }
+    if (!response.ok) throw new Error(await errorMessage(response));
+    return response.json() as Promise<Medicine[]>;
+  };
+
+  const chooseMedicine = (medicine: Medicine) => {
+    setSelectedDirectoryMedicine(medicine);
+    setForm({
+      brand_name: medicine.brand_name,
+      generic_name: medicine.generic_name,
+      active_ingredient: medicine.active_ingredient,
+      strength: medicine.strength,
+      dosage_form: medicine.dosage_form,
+      pack_size: medicine.pack_size,
+      manufacturer: medicine.manufacturer,
+    });
+    setEditingId(medicine.id);
   };
 
   const saveMedicine = async (event: FormEvent) => {
@@ -207,7 +206,9 @@ export default function MedicineCatalog({ token, onUnauthorized }: Props) {
       const medicine: Medicine = await response.json();
       resetForm();
       setMessage(editingId ? `${medicine.brand_name} updated` : `${medicine.brand_name} added`);
-      await Promise.all([loadMedicines(), loadMedicineCount()]);
+      setSelectedDirectoryMedicine(medicine);
+      setSearch(medicine.brand_name);
+      await loadMedicineCount();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Unable to save medicine");
     }
@@ -228,8 +229,9 @@ export default function MedicineCatalog({ token, onUnauthorized }: Props) {
       }
       if (!response.ok) throw new Error(await errorMessage(response));
       if (editingId === medicine.id) resetForm();
+      else if (selectedDirectoryMedicine?.id === medicine.id) setSelectedDirectoryMedicine(null);
       setMessage(`${medicine.brand_name} deleted`);
-      await Promise.all([loadMedicines(), loadMedicineCount()]);
+      await loadMedicineCount();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Unable to delete medicine");
     }
@@ -311,7 +313,7 @@ export default function MedicineCatalog({ token, onUnauthorized }: Props) {
       setFiles([]);
       if (fileInput.current) fileInput.current.value = "";
       setMessage("Medicine import finished");
-      await Promise.all([loadMedicines(), loadMedicineCount()]);
+      await loadMedicineCount();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Unable to import medicine records");
     } finally {
@@ -493,58 +495,60 @@ export default function MedicineCatalog({ token, onUnauthorized }: Props) {
             <span>MEDICINE DATABASE</span>
             <strong>{medicineCount.toLocaleString()} Medicines Available</strong>
           </div>
-          <label className="medicine-directory-search">
-            Search medicines
-            <input
-              type="search"
-              placeholder="Brand, generic, ingredient, strength, or pack size"
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-            />
-          </label>
-          <div className="medicine-search-results" role="listbox" aria-label="Medicine search results">
-            {medicines.map((medicine) => (
-              <article className="medicine-option" role="option" aria-selected="false" key={medicine.id}>
-                <span>
-                  <strong>{medicine.brand_name}</strong>
-                  <small>
-                    {[medicine.generic_name, medicine.active_ingredient, medicine.strength, medicine.dosage_form, medicine.pack_size]
-                      .filter(Boolean)
-                      .join(" · ") || "No additional details"}
-                  </small>
-                </span>
-                <div className="medicine-row-actions">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setForm({
-                        brand_name: medicine.brand_name,
-                        generic_name: medicine.generic_name,
-                        active_ingredient: medicine.active_ingredient,
-                        strength: medicine.strength,
-                        dosage_form: medicine.dosage_form,
-                        pack_size: medicine.pack_size,
-                        manufacturer: medicine.manufacturer,
-                      });
-                      setEditingId(medicine.id);
-                    }}
-                  >
-                    Edit
-                  </button>
-                  <button
-                    type="button"
-                    className="text-button danger-text"
-                    onClick={() => void deleteMedicine(medicine)}
-                  >
-                    Delete
-                  </button>
-                </div>
-              </article>
-            ))}
-            {search.trim() && medicines.length === 0 && (
-              <p className="medicine-search-empty">No medicines match this search.</p>
-            )}
-          </div>
+          <AutocompleteInput<Medicine>
+            label="Search medicines"
+            className="medicine-directory-search"
+            optionClassName="medicine-option"
+            placeholder="Brand, generic, ingredient, strength, or pack size"
+            value={search}
+            search={searchMedicines}
+            getKey={(medicine) => medicine.id}
+            getLabel={(medicine) => medicine.brand_name}
+            onChange={(value) => {
+              setSearch(value);
+              setSelectedDirectoryMedicine(null);
+            }}
+            onSelect={(medicine) => {
+              setSearch(medicine.brand_name);
+              chooseMedicine(medicine);
+            }}
+            renderOption={(medicine, term) => {
+              const details = [
+                medicine.generic_name,
+                medicine.active_ingredient,
+                medicine.strength,
+                medicine.dosage_form,
+                medicine.pack_size,
+              ].filter(Boolean).join(" · ");
+              return (
+                <>
+                  <strong>{highlightMatches(medicine.brand_name, term)}</strong>
+                  <small>{details ? highlightMatches(details, term) : "No additional details"}</small>
+                </>
+              );
+            }}
+          />
+          {selectedDirectoryMedicine && (
+            <div className="medicine-selected-record">
+              <span>
+                Selected from the existing database: <strong>{selectedDirectoryMedicine.brand_name}</strong>
+                <small>{[
+                  selectedDirectoryMedicine.generic_name,
+                  selectedDirectoryMedicine.active_ingredient,
+                  selectedDirectoryMedicine.strength,
+                  selectedDirectoryMedicine.dosage_form,
+                  selectedDirectoryMedicine.pack_size,
+                ].filter(Boolean).join(" · ")}</small>
+              </span>
+              <button
+                type="button"
+                className="text-button danger-text"
+                onClick={() => void deleteMedicine(selectedDirectoryMedicine)}
+              >
+                Delete
+              </button>
+            </div>
+          )}
         </section>
       </section>
       {error && <p className="medicine-error" role="alert">{error}</p>}

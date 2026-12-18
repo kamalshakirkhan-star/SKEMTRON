@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import API from "./api";
 import { saveWorkbook } from "./saveWorkbook";
+import AutocompleteInput, { highlightMatches } from "./AutocompleteInput";
 
 type Props = {
   token: string;
@@ -136,13 +137,11 @@ export default function PatientCreditManagement({ token, onUnauthorized }: Props
   const [busy, setBusy] = useState(false);
 
   const [salePatientQuery, setSalePatientQuery] = useState("");
-  const [salePatientMatches, setSalePatientMatches] = useState<Patient[]>([]);
   const [salePatient, setSalePatient] = useState<Patient | null>(null);
   const [showNewPatient, setShowNewPatient] = useState(false);
   const [newPatientName, setNewPatientName] = useState("");
   const [newPatientPhone, setNewPatientPhone] = useState("");
   const [medicineQuery, setMedicineQuery] = useState("");
-  const [medicineMatches, setMedicineMatches] = useState<Medicine[]>([]);
   const [selectedMedicine, setSelectedMedicine] = useState<Medicine | null>(null);
   const [saleQuantity, setSaleQuantity] = useState("1");
   const [salePrice, setSalePrice] = useState("");
@@ -162,7 +161,6 @@ export default function PatientCreditManagement({ token, onUnauthorized }: Props
   const [selectedTransaction, setSelectedTransaction] = useState<CreditTransaction | null>(null);
 
   const [paymentPatientQuery, setPaymentPatientQuery] = useState("");
-  const [paymentPatientMatches, setPaymentPatientMatches] = useState<Patient[]>([]);
   const [paymentPatient, setPaymentPatient] = useState<Patient | null>(null);
   const [patientTransactions, setPatientTransactions] = useState<CreditTransaction[]>([]);
   const [paymentAmount, setPaymentAmount] = useState("");
@@ -183,9 +181,6 @@ export default function PatientCreditManagement({ token, onUnauthorized }: Props
   const [ledgerRows, setLedgerRows] = useState<CreditLedgerEntry[]>([]);
   const [printMode, setPrintMode] = useState<"sale" | "payment" | "ledger" | "">("");
 
-  const salePatientRequest = useRef(0);
-  const paymentPatientRequest = useRef(0);
-  const medicineRequest = useRef(0);
   const registerRequest = useRef(0);
   const ledgerRequest = useRef(0);
   const saleIdempotencyKey = useRef("");
@@ -207,6 +202,39 @@ export default function PatientCreditManagement({ token, onUnauthorized }: Props
     }
     if (!response.ok) throw new Error(await readError(response));
     return response;
+  };
+
+  const searchCreditPatients = async (query: string, signal: AbortSignal) => {
+    const params = new URLSearchParams({ search: query, limit: "20" });
+    const response = await request(`/api/credit/patients?${params}`, { signal });
+    return response.json() as Promise<Patient[]>;
+  };
+
+  const searchCreditMedicines = async (query: string, signal: AbortSignal) => {
+    const params = new URLSearchParams({ search: query, limit: "20" });
+    const response = await request(`/api/medicines?${params}`, { signal });
+    return response.json() as Promise<Medicine[]>;
+  };
+
+  const searchRegisterSales = async (query: string, signal: AbortSignal) => {
+    const params = new URLSearchParams({ search: query, limit: "20" });
+    if (registerStatus) params.set("status", registerStatus);
+    if (registerFrom) params.set("date_from", registerFrom);
+    if (registerTo) params.set("date_to", registerTo);
+    const response = await request(`/api/credit/sales?${params}`, { signal });
+    const result = await response.json();
+    return result.items as CreditTransaction[];
+  };
+
+  const searchLedgerEntries = async (query: string, signal: AbortSignal) => {
+    const params = new URLSearchParams({ search: query, limit: "20" });
+    if (ledgerType) params.set("entry_type", ledgerType);
+    if (ledgerMethod) params.set("payment_method", ledgerMethod);
+    if (ledgerFrom) params.set("date_from", ledgerFrom);
+    if (ledgerTo) params.set("date_to", ledgerTo);
+    const response = await request(`/api/credit/ledger?${params}`, { signal });
+    const result = await response.json();
+    return result.items as CreditLedgerEntry[];
   };
 
   const loadSummary = async () => {
@@ -293,66 +321,6 @@ export default function PatientCreditManagement({ token, onUnauthorized }: Props
     const timer = window.setTimeout(() => void loadLedger(0), 160);
     return () => window.clearTimeout(timer);
   }, [activeTab, ledgerSearch, ledgerType, ledgerMethod, ledgerFrom, ledgerTo, token]);
-
-  useEffect(() => {
-    const requestId = ++salePatientRequest.current;
-    if (!salePatientQuery.trim() || salePatient) {
-      setSalePatientMatches([]);
-      return;
-    }
-    const timer = window.setTimeout(async () => {
-      try {
-        const params = new URLSearchParams({ search: salePatientQuery.trim(), limit: "20" });
-        const response = await request(`/api/credit/patients?${params}`);
-        if (requestId === salePatientRequest.current) setSalePatientMatches(await response.json());
-      } catch (reason) {
-        if (requestId === salePatientRequest.current) {
-          setError(reason instanceof Error ? reason.message : "Patient search is unavailable");
-        }
-      }
-    }, 140);
-    return () => window.clearTimeout(timer);
-  }, [salePatientQuery, salePatient, token]);
-
-  useEffect(() => {
-    const requestId = ++medicineRequest.current;
-    if (!medicineQuery.trim() || selectedMedicine) {
-      setMedicineMatches([]);
-      return;
-    }
-    const timer = window.setTimeout(async () => {
-      try {
-        const params = new URLSearchParams({ search: medicineQuery.trim(), limit: "20" });
-        const response = await request(`/api/medicines?${params}`);
-        if (requestId === medicineRequest.current) setMedicineMatches(await response.json());
-      } catch (reason) {
-        if (requestId === medicineRequest.current) {
-          setError(reason instanceof Error ? reason.message : "Medicine search is unavailable");
-        }
-      }
-    }, 140);
-    return () => window.clearTimeout(timer);
-  }, [medicineQuery, selectedMedicine, token]);
-
-  useEffect(() => {
-    const requestId = ++paymentPatientRequest.current;
-    if (!paymentPatientQuery.trim() || paymentPatient) {
-      setPaymentPatientMatches([]);
-      return;
-    }
-    const timer = window.setTimeout(async () => {
-      try {
-        const params = new URLSearchParams({ search: paymentPatientQuery.trim(), limit: "20" });
-        const response = await request(`/api/credit/patients?${params}`);
-        if (requestId === paymentPatientRequest.current) setPaymentPatientMatches(await response.json());
-      } catch (reason) {
-        if (requestId === paymentPatientRequest.current) {
-          setError(reason instanceof Error ? reason.message : "Patient search is unavailable");
-        }
-      }
-    }, 140);
-    return () => window.clearTimeout(timer);
-  }, [paymentPatientQuery, paymentPatient, token]);
 
   const saleTotal = useMemo(
     () => saleLines.reduce((sum, line) => sum + line.quantity * line.unitPriceMinor, 0),
@@ -585,18 +553,15 @@ export default function PatientCreditManagement({ token, onUnauthorized }: Props
 
   const searchPatients = (panel: PatientPanel) => {
     const value = panel === "sale" ? salePatientQuery : paymentPatientQuery;
-    const matches = panel === "sale" ? salePatientMatches : paymentPatientMatches;
     const onChoose = (patient: Patient) => {
       if (panel === "sale") {
         saleIdempotencyKey.current = "";
         setSalePatient(patient);
         setSalePatientQuery(patient.full_name);
-        setSalePatientMatches([]);
       } else {
         paymentIdempotencyKey.current = "";
         setPaymentPatient(patient);
         setPaymentPatientQuery(patient.full_name);
-        setPaymentPatientMatches([]);
         setPatientTransactions([]);
         void loadPatientHistory(patient.id);
       }
@@ -615,36 +580,35 @@ export default function PatientCreditManagement({ token, onUnauthorized }: Props
     };
     return (
       <div className="credit-patient-search">
-        <label>
-          {panel === "sale" ? "Search existing patient" : "Find patient to receive payment"}
-          <input
-            type="search"
-            value={value}
-            placeholder="Name, mobile, patient ID"
-            onChange={(event) => {
-              if (panel === "sale") {
-                saleIdempotencyKey.current = "";
-                setSalePatient(null);
-                setSalePatientQuery(event.target.value);
-              } else {
-                paymentIdempotencyKey.current = "";
-                setPaymentPatient(null);
-                setPaymentPatientQuery(event.target.value);
-              }
-            }}
-          />
-        </label>
-        {matches.length > 0 && (
-          <div className="credit-suggestions">
-            {matches.map((patient) => (
-              <button type="button" key={patient.id} onClick={() => onChoose(patient)}>
-                <strong>{patient.full_name}</strong>
-                <span>{patient.code} · {patient.phone || "No mobile"}</span>
-                {panel === "payment" && <small>Outstanding {money(patient.outstanding_minor || 0)}</small>}
-              </button>
-            ))}
-          </div>
-        )}
+        <AutocompleteInput<Patient>
+          label={panel === "sale" ? "Search existing patient" : "Find patient to receive payment"}
+          value={value}
+          placeholder="Name, mobile, patient ID"
+          className="credit-patient-autocomplete"
+          search={searchCreditPatients}
+          getKey={(patient) => patient.id}
+          getLabel={(patient) => patient.full_name}
+          onChange={(query) => {
+            if (panel === "sale") {
+              saleIdempotencyKey.current = "";
+              setSalePatient(null);
+              setSalePatientQuery(query);
+            } else {
+              paymentIdempotencyKey.current = "";
+              setPaymentPatient(null);
+              setPaymentPatientQuery(query);
+              setPatientTransactions([]);
+            }
+          }}
+          onSelect={onChoose}
+          renderOption={(patient, query) => (
+            <>
+              <strong>{highlightMatches(patient.full_name, query)}</strong>
+              <span>{highlightMatches(patient.code, query)} · {highlightMatches(patient.phone || "No mobile", query)}</span>
+              {panel === "payment" && <small>Outstanding {money(patient.outstanding_minor || 0)}</small>}
+            </>
+          )}
+        />
         {panel === "sale" && salePatient && (
           <div className="credit-selected-patient">
             <span><strong>{salePatient.full_name}</strong> · {salePatient.code} · {salePatient.phone || "No mobile"}</span>
@@ -709,46 +673,37 @@ export default function PatientCreditManagement({ token, onUnauthorized }: Props
               )}
             </div>
             <div className="credit-sale-product">
-              <label className="credit-medicine-search">
-                Search medicine database
-                <input
-                  type="search"
-                  value={selectedMedicine ? selectedMedicine.brand_name : medicineQuery}
-                  placeholder="Brand, generic, ingredient, strength, or form"
-                  autoComplete="off"
-                  aria-autocomplete="list"
-                  aria-expanded={medicineMatches.length > 0}
-                  aria-controls="credit-medicine-suggestions"
-                  onChange={(event) => {
-                    setSelectedMedicine(null);
-                    setMedicineQuery(event.target.value);
-                  }}
-                />
-              </label>
-              {medicineMatches.length > 0 && (
-                <div id="credit-medicine-suggestions" className="credit-suggestions" role="listbox">
-                  {medicineMatches.map((medicine) => (
-                    <button
-                      type="button"
-                      role="option"
-                      aria-selected={false}
-                      key={medicine.id}
-                      onClick={() => {
-                        setSelectedMedicine(medicine);
-                        setMedicineQuery(medicine.brand_name);
-                        setMedicineMatches([]);
-                      }}
-                    >
-                      <strong>{medicine.brand_name}</strong>
-                      <span>
-                        {[medicine.generic_name, medicine.active_ingredient, medicine.strength, medicine.dosage_form, medicine.pack_size]
-                          .filter(Boolean)
-                          .join(" · ")}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              )}
+              <AutocompleteInput<Medicine>
+                label="Search medicine database"
+                value={selectedMedicine ? selectedMedicine.brand_name : medicineQuery}
+                placeholder="Brand, generic, ingredient, strength, or form"
+                className="credit-medicine-search"
+                search={searchCreditMedicines}
+                getKey={(medicine) => medicine.id}
+                getLabel={(medicine) => medicine.brand_name}
+                onChange={(query) => {
+                  setSelectedMedicine(null);
+                  setMedicineQuery(query);
+                }}
+                onSelect={(medicine) => {
+                  setSelectedMedicine(medicine);
+                  setMedicineQuery(medicine.brand_name);
+                }}
+                renderOption={(medicine, query) => (
+                  <>
+                    <strong>{highlightMatches(medicine.brand_name, query)}</strong>
+                    <span>{[
+                      medicine.generic_name,
+                      medicine.active_ingredient,
+                      medicine.strength,
+                      medicine.dosage_form,
+                      medicine.pack_size,
+                    ].filter(Boolean).join(" · ").split(/(\s+)/).map((part, index) => (
+                      <span key={`${part}-${index}`}>{highlightMatches(part, query)}</span>
+                    ))}</span>
+                  </>
+                )}
+              />
             </div>
             <label>Quantity<input type="number" min="1" step="1" value={saleQuantity} onChange={(event) => setSaleQuantity(event.target.value)} /></label>
             <label>Unit price (SAR)<input type="number" min="0" step="0.01" value={salePrice} onChange={(event) => setSalePrice(event.target.value)} placeholder="Enter selling price" /></label>
@@ -795,7 +750,30 @@ export default function PatientCreditManagement({ token, onUnauthorized }: Props
             <button type="button" className="credit-secondary-button" onClick={() => void exportWorkbook("/api/credit/sales/export.xlsx", "skemtron-patient-credit-sales.xlsx")}>Export Excel</button>
           </div>
           <div className="credit-filter-row">
-            <label>Search<input type="search" value={registerSearch} placeholder="Patient, mobile, transaction, medicine" onChange={(event) => { setRegisterSearch(event.target.value); setRegisterPage(0); }} /></label>
+            <AutocompleteInput<CreditTransaction>
+              label="Search"
+              placeholder="Patient, mobile, transaction, medicine"
+              value={registerSearch}
+              searchKey={`${registerStatus}|${registerFrom}|${registerTo}`}
+              search={searchRegisterSales}
+              getKey={(transaction) => transaction.id}
+              getLabel={(transaction) => transaction.transaction_number}
+              onChange={(value) => { setRegisterSearch(value); setRegisterPage(0); }}
+              onSelect={(transaction) => {
+                setRegisterSearch(transaction.transaction_number);
+                setRegisterPage(0);
+                void loadTransactionDetail(transaction.id);
+              }}
+              renderOption={(transaction, term) => (
+                <>
+                  <strong>{highlightMatches(transaction.patient_name, term)} · {highlightMatches(transaction.transaction_number, term)}</strong>
+                  <span>{transaction.products.map((product) => product.description).join(", ").split(/(\s+)/).map((part, index) => (
+                    <span key={`${part}-${index}`}>{highlightMatches(part, term)}</span>
+                  ))}</span>
+                  <small>{money(transaction.total_minor)} · outstanding {money(transaction.outstanding_minor)}</small>
+                </>
+              )}
+            />
             <label>Status<select value={registerStatus} onChange={(event) => { setRegisterStatus(event.target.value); setRegisterPage(0); }}><option value="">All statuses</option><option value="unpaid">Unpaid</option><option value="partially_paid">Partially paid</option><option value="paid">Paid</option></select></label>
             <label>From<input type="date" value={registerFrom} onChange={(event) => { setRegisterFrom(event.target.value); setRegisterPage(0); }} /></label>
             <label>To<input type="date" value={registerTo} onChange={(event) => { setRegisterTo(event.target.value); setRegisterPage(0); }} /></label>
@@ -886,7 +864,27 @@ export default function PatientCreditManagement({ token, onUnauthorized }: Props
             </div>
           </div>
           <div className="credit-filter-row">
-            <label>Patient / entry search<input type="search" value={ledgerSearch} onChange={(event) => { setLedgerSearch(event.target.value); setLedgerPage(0); }} placeholder="Patient, mobile, entry, description" /></label>
+            <AutocompleteInput<CreditLedgerEntry>
+              label="Patient / entry search"
+              placeholder="Patient, mobile, entry, description"
+              value={ledgerSearch}
+              searchKey={`${ledgerType}|${ledgerMethod}|${ledgerFrom}|${ledgerTo}`}
+              search={searchLedgerEntries}
+              getKey={(entry) => entry.id}
+              getLabel={(entry) => entry.entry_number}
+              onChange={(value) => { setLedgerSearch(value); setLedgerPage(0); }}
+              onSelect={(entry) => {
+                setLedgerSearch(entry.entry_number);
+                setLedgerPage(0);
+              }}
+              renderOption={(entry, term) => (
+                <>
+                  <strong>{highlightMatches(entry.patient_name, term)} · {highlightMatches(entry.entry_number, term)}</strong>
+                  <span>{highlightMatches(entry.description, term)}</span>
+                  <small>{entry.entry_type.replaceAll("_", " ")} · {money(entry.debit_minor || entry.credit_minor)}</small>
+                </>
+              )}
+            />
             <label>Type<select value={ledgerType} onChange={(event) => { setLedgerType(event.target.value); setLedgerPage(0); }}><option value="">All types</option><option value="credit_sale">Credit sale</option><option value="credit_payment">Credit payment</option><option value="credit_adjustment">Credit adjustment</option></select></label>
             <label>Payment method<select value={ledgerMethod} onChange={(event) => { setLedgerMethod(event.target.value); setLedgerPage(0); }}><option value="">All methods</option><option value="cash">Cash</option><option value="card">Card</option><option value="bank_transfer">Bank transfer</option><option value="other">Other</option></select></label>
             <label>From<input type="date" value={ledgerFrom} onChange={(event) => { setLedgerFrom(event.target.value); setLedgerPage(0); }} /></label>

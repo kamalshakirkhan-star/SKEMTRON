@@ -60,7 +60,7 @@ test("clinical reference focuses diagnosis search and displays source-cited veri
   const diagnosis = page.getByLabel("Diagnosis");
   await expect(diagnosis).toBeFocused();
   await diagnosis.fill("F");
-  await expect(page.getByRole("button", { name: "Fixture condition", exact: true })).toBeVisible();
+  await expect(page.getByRole("option", { name: /Fixture condition/ })).toBeVisible();
   await diagnosis.fill("Fixture condition");
   await diagnosis.press("Enter");
 

@@ -112,7 +112,7 @@ test("purchase orders support keyboard entry, quantity editing, merging, and sav
 
   await search.fill("A");
   await expect(page.locator(".medicine-option")).toHaveCount(2);
-  await search.press("Enter");
+  await search.press("Tab");
   await expect(packs).toBeFocused();
   await packs.fill("3");
   await packs.press("Enter");
