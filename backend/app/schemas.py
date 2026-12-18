@@ -1,7 +1,7 @@
 import uuid
 from datetime import date, datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class HealthResponse(BaseModel):
@@ -343,6 +343,57 @@ class CashCloseResponse(BaseModel):
     expense_description: str | None
     atm_balance_minor: int
     status: str
+
+
+class MonthlyReconciliationSheetCreate(BaseModel):
+    year: int = Field(ge=1900, le=2200)
+    month: int = Field(ge=1, le=12)
+
+
+class MonthlyReconciliationEntryUpsert(BaseModel):
+    total_sale_minor: int = Field(ge=0, le=2_147_483_647)
+    atm_sale_minor: int = Field(ge=0, le=2_147_483_647)
+    expense_minor: int = Field(ge=0, le=2_147_483_647)
+
+    @model_validator(mode="after")
+    def validate_cash_breakdown(self):
+        if self.atm_sale_minor > self.total_sale_minor:
+            raise ValueError("ATM daily sale cannot exceed total daily sale")
+        if self.expense_minor > self.total_sale_minor - self.atm_sale_minor:
+            raise ValueError("Daily expenses cannot exceed the available cash balance")
+        return self
+
+
+class MonthlyReconciliationEntryResponse(BaseModel):
+    day: int
+    total_sale_minor: int
+    atm_sale_minor: int
+    expense_minor: int
+    daily_balance_minor: int
+    cumulative_balance_minor: int
+
+
+class MonthlyReconciliationSheetResponse(BaseModel):
+    id: uuid.UUID
+    year: int
+    month: int
+    month_days: int
+    entries: list[MonthlyReconciliationEntryResponse]
+    total_monthly_sales_minor: int
+    total_monthly_atm_sales_minor: int
+    total_monthly_expenses_minor: int
+    total_daily_balances_minor: int
+    final_cumulative_balance_minor: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class MonthlyReconciliationHistoryResponse(BaseModel):
+    id: uuid.UUID
+    year: int
+    month: int
+    entry_count: int
+    updated_at: datetime
 
 
 class SmsCampaignCreate(BaseModel):

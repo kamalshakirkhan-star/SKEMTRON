@@ -4,6 +4,7 @@ import MedicineCatalog from "./MedicineCatalog";
 import PurchaseOrders from "./PurchaseOrders";
 import ClinicalTreatmentReference from "./ClinicalTreatmentReference";
 import PatientCreditManagement from "./PatientCreditManagement";
+import MonthlyReconciliation from "./MonthlyReconciliation";
 import API from "./api";
 
 type Patient = {
@@ -186,6 +187,7 @@ export default function App() {
     expense: "",
     expense_description: "",
   });
+  const [reconciliationTab, setReconciliationTab] = useState<"monthly" | "daily">("monthly");
   const [reconciliationSales, setReconciliationSales] = useState({
     cash_minor: 0,
     atm_minor: 0,
@@ -1147,6 +1149,30 @@ export default function App() {
         )}
 
         {active === "Reconciliation" && (
+          <section className="reconciliation-module">
+            <div className="reconciliation-module-tabs" role="tablist" aria-label="Reconciliation views">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={reconciliationTab === "monthly"}
+                className={reconciliationTab === "monthly" ? "active" : ""}
+                onClick={() => setReconciliationTab("monthly")}
+              >
+                Monthly sheet
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={reconciliationTab === "daily"}
+                className={reconciliationTab === "daily" ? "active" : ""}
+                onClick={() => setReconciliationTab("daily")}
+              >
+                Daily cash close
+              </button>
+            </div>
+            {reconciliationTab === "monthly" ? (
+              <MonthlyReconciliation token={token} onUnauthorized={() => expireSession()} />
+            ) : (
           <>
             <section className="data-card">
               <h3>Sales for {reconciliationForm.session_date}</h3>
@@ -1255,6 +1281,8 @@ export default function App() {
               )}
             </section>
           </>
+            )}
+          </section>
         )}
 
         {active === "SMS" && (

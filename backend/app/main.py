@@ -1,4 +1,5 @@
 from pathlib import Path
+from calendar import monthrange
 from datetime import date, datetime, time, timedelta, timezone
 from functools import lru_cache
 from difflib import SequenceMatcher
@@ -32,7 +33,7 @@ from argon2.exceptions import VerifyMismatchError
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, status, UploadFile, File, Header, Form
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, FileResponse
+from fastapi.responses import StreamingResponse, FileResponse, Response
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from reportlab.lib.pagesizes import A4
@@ -50,6 +51,8 @@ from app.models import (
     Account,
     CardTransaction,
     CashSession,
+    MonthlyReconciliationEntry,
+    MonthlyReconciliationSheet,
     ClinicalDiagnosisAlias,
     ClinicalReferenceBook,
     ClinicalTreatment,
@@ -91,6 +94,10 @@ from app.schemas import (
     AccountResponse,
     CashCloseCreate,
     CashCloseResponse,
+    MonthlyReconciliationEntryUpsert,
+    MonthlyReconciliationHistoryResponse,
+    MonthlyReconciliationSheetCreate,
+    MonthlyReconciliationSheetResponse,
     SmsCampaignCreate,
     SmsCampaignResponse,
     SyncOperationCreate,
@@ -2535,6 +2542,332 @@ def close_cash_session(
 @app.get("/api/cash-close", response_model=list[CashCloseResponse])
 def list_cash_sessions(db: Session = Depends(get_db)):
     return db.query(CashSession).order_by(CashSession.session_date.desc()).all()
+
+
+def monthly_reconciliation_response(
+    sheet: MonthlyReconciliationSheet,
+    db: Session,
+) -> dict:
+    month_days = monthrange(sheet.year, sheet.month)[1]
+    saved_entries = (
+        db.query(MonthlyReconciliationEntry)
+        .filter(MonthlyReconciliationEntry.sheet_id == sheet.id)
+        .order_by(MonthlyReconciliationEntry.day)
+        .all()
+    )
+    saved_by_day = {entry.day: entry for entry in saved_entries}
+    cumulative = 0
+    total_sales = 0
+    total_atm = 0
+    total_expenses = 0
+    total_daily_balances = 0
+    entries = []
+    for day in range(1, month_days + 1):
+        stored = saved_by_day.get(day)
+        total = stored.total_sale_minor if stored else 0
+        atm = stored.atm_sale_minor if stored else 0
+        expense = stored.expense_minor if stored else 0
+        daily_balance = total - atm - expense
+        cumulative += daily_balance
+        total_sales += total
+        total_atm += atm
+        total_expenses += expense
+        total_daily_balances += daily_balance
+        if stored:
+            entries.append(
+                {
+                    "day": day,
+                    "total_sale_minor": total,
+                    "atm_sale_minor": atm,
+                    "expense_minor": expense,
+                    "daily_balance_minor": daily_balance,
+                    "cumulative_balance_minor": cumulative,
+                }
+            )
+    return {
+        "id": sheet.id,
+        "year": sheet.year,
+        "month": sheet.month,
+        "month_days": month_days,
+        "entries": entries,
+        "total_monthly_sales_minor": total_sales,
+        "total_monthly_atm_sales_minor": total_atm,
+        "total_monthly_expenses_minor": total_expenses,
+        "total_daily_balances_minor": total_daily_balances,
+        "final_cumulative_balance_minor": cumulative,
+        "created_at": sheet.created_at,
+        "updated_at": sheet.updated_at,
+    }
+
+
+def get_monthly_reconciliation_sheet(
+    db: Session,
+    year: int,
+    month: int,
+) -> MonthlyReconciliationSheet:
+    if not 1900 <= year <= 2200 or not 1 <= month <= 12:
+        raise HTTPException(status_code=422, detail="Choose a valid month and year")
+    sheet = (
+        db.query(MonthlyReconciliationSheet)
+        .filter(
+            MonthlyReconciliationSheet.year == year,
+            MonthlyReconciliationSheet.month == month,
+        )
+        .first()
+    )
+    if sheet is None:
+        raise HTTPException(status_code=404, detail="Monthly reconciliation sheet not found")
+    return sheet
+
+
+def validate_reconciliation_export_range(
+    year: int,
+    month: int,
+    from_day: int | None,
+    to_day: int | None,
+) -> tuple[int | None, int | None]:
+    days_in_month = monthrange(year, month)[1]
+    if from_day is not None and from_day > days_in_month:
+        raise HTTPException(status_code=422, detail="Start day does not exist in this month")
+    if to_day is not None and to_day > days_in_month:
+        raise HTTPException(status_code=422, detail="End day does not exist in this month")
+    selected_from = from_day or (to_day if to_day is not None else None)
+    selected_to = to_day or (from_day if from_day is not None else None)
+    if selected_from is not None and selected_to is not None and selected_from > selected_to:
+        raise HTTPException(status_code=422, detail="Start day must not be after end day")
+    return selected_from, selected_to
+
+
+@app.get(
+    "/api/reconciliation/monthly",
+    response_model=list[MonthlyReconciliationHistoryResponse],
+)
+def list_monthly_reconciliation_sheets(db: Session = Depends(get_db)):
+    sheets = (
+        db.query(MonthlyReconciliationSheet)
+        .order_by(
+            MonthlyReconciliationSheet.year.desc(),
+            MonthlyReconciliationSheet.month.desc(),
+        )
+        .all()
+    )
+    if not sheets:
+        return []
+    counts = dict(
+        db.query(
+            MonthlyReconciliationEntry.sheet_id,
+            func.count(MonthlyReconciliationEntry.id),
+        )
+        .filter(MonthlyReconciliationEntry.sheet_id.in_([sheet.id for sheet in sheets]))
+        .group_by(MonthlyReconciliationEntry.sheet_id)
+        .all()
+    )
+    return [
+        {
+            "id": sheet.id,
+            "year": sheet.year,
+            "month": sheet.month,
+            "entry_count": counts.get(sheet.id, 0),
+            "updated_at": sheet.updated_at,
+        }
+        for sheet in sheets
+    ]
+
+
+@app.post(
+    "/api/reconciliation/monthly",
+    response_model=MonthlyReconciliationSheetResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_monthly_reconciliation_sheet(
+    payload: MonthlyReconciliationSheetCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Cashier", "Accountant")),
+):
+    existing = (
+        db.query(MonthlyReconciliationSheet)
+        .filter(
+            MonthlyReconciliationSheet.year == payload.year,
+            MonthlyReconciliationSheet.month == payload.month,
+        )
+        .first()
+    )
+    if existing is not None:
+        raise HTTPException(status_code=409, detail="A sheet already exists for this month")
+    sheet = MonthlyReconciliationSheet(year=payload.year, month=payload.month)
+    db.add(sheet)
+    try:
+        db.commit()
+    except IntegrityError as error:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="A sheet already exists for this month",
+        ) from error
+    db.refresh(sheet)
+    return monthly_reconciliation_response(sheet, db)
+
+
+@app.get(
+    "/api/reconciliation/monthly/{year}/{month}",
+    response_model=MonthlyReconciliationSheetResponse,
+)
+def get_monthly_reconciliation(
+    year: int,
+    month: int,
+    db: Session = Depends(get_db),
+):
+    sheet = get_monthly_reconciliation_sheet(db, year, month)
+    return monthly_reconciliation_response(sheet, db)
+
+
+@app.put(
+    "/api/reconciliation/monthly/{year}/{month}/entries/{day}",
+    response_model=MonthlyReconciliationSheetResponse,
+)
+def upsert_monthly_reconciliation_entry(
+    year: int,
+    month: int,
+    day: int,
+    payload: MonthlyReconciliationEntryUpsert,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Cashier", "Accountant")),
+):
+    sheet = get_monthly_reconciliation_sheet(db, year, month)
+    if not 1 <= day <= monthrange(year, month)[1]:
+        raise HTTPException(status_code=422, detail="This calendar day does not exist")
+    entry = (
+        db.query(MonthlyReconciliationEntry)
+        .filter(
+            MonthlyReconciliationEntry.sheet_id == sheet.id,
+            MonthlyReconciliationEntry.day == day,
+        )
+        .first()
+    )
+    if entry is None:
+        entry = MonthlyReconciliationEntry(sheet_id=sheet.id, day=day)
+        db.add(entry)
+    entry.total_sale_minor = payload.total_sale_minor
+    entry.atm_sale_minor = payload.atm_sale_minor
+    entry.expense_minor = payload.expense_minor
+    sheet.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    try:
+        db.commit()
+    except IntegrityError as error:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="This daily entry was changed by another request; reload the sheet",
+        ) from error
+    db.refresh(sheet)
+    return monthly_reconciliation_response(sheet, db)
+
+
+@app.delete(
+    "/api/reconciliation/monthly/{year}/{month}/entries/{day}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def delete_monthly_reconciliation_entry(
+    year: int,
+    month: int,
+    day: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("Cashier", "Accountant")),
+):
+    sheet = get_monthly_reconciliation_sheet(db, year, month)
+    if not 1 <= day <= monthrange(year, month)[1]:
+        raise HTTPException(status_code=422, detail="This calendar day does not exist")
+    entry = (
+        db.query(MonthlyReconciliationEntry)
+        .filter(
+            MonthlyReconciliationEntry.sheet_id == sheet.id,
+            MonthlyReconciliationEntry.day == day,
+        )
+        .first()
+    )
+    if entry is None:
+        raise HTTPException(status_code=404, detail="Daily reconciliation entry not found")
+    db.delete(entry)
+    sheet.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+def reconciliation_export_response(
+    year: int,
+    month: int,
+    db: Session,
+    from_day: int | None,
+    to_day: int | None,
+    summary_only: bool,
+    file_type: str,
+):
+    from app.reconciliation_reports import (
+        build_excel_reconciliation_report,
+        build_pdf_reconciliation_report,
+    )
+
+    sheet = get_monthly_reconciliation_sheet(db, year, month)
+    selected_from, selected_to = validate_reconciliation_export_range(
+        year,
+        month,
+        from_day,
+        to_day,
+    )
+    payload = monthly_reconciliation_response(sheet, db)
+    generated_at = datetime.now(BUSINESS_TIMEZONE)
+    if file_type == "xlsx":
+        content = build_excel_reconciliation_report(
+            payload,
+            generated_at,
+            selected_from,
+            selected_to,
+            summary_only,
+        )
+        media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    else:
+        content = build_pdf_reconciliation_report(
+            payload,
+            generated_at,
+            selected_from,
+            selected_to,
+            summary_only,
+        )
+        media_type = "application/pdf"
+    filename = f"monthly-sales-reconciliation-{year}-{month:02}.{file_type}"
+    return StreamingResponse(
+        iter([content]),
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/reconciliation/monthly/{year}/{month}/export.xlsx")
+def export_monthly_reconciliation_excel(
+    year: int,
+    month: int,
+    from_day: int | None = Query(default=None, ge=1, le=31),
+    to_day: int | None = Query(default=None, ge=1, le=31),
+    summary_only: bool = False,
+    db: Session = Depends(get_db),
+):
+    return reconciliation_export_response(
+        year, month, db, from_day, to_day, summary_only, "xlsx"
+    )
+
+
+@app.get("/api/reconciliation/monthly/{year}/{month}/export.pdf")
+def export_monthly_reconciliation_pdf(
+    year: int,
+    month: int,
+    from_day: int | None = Query(default=None, ge=1, le=31),
+    to_day: int | None = Query(default=None, ge=1, le=31),
+    summary_only: bool = False,
+    db: Session = Depends(get_db),
+):
+    return reconciliation_export_response(
+        year, month, db, from_day, to_day, summary_only, "pdf"
+    )
 
 
 @app.post("/api/sms-campaigns", response_model=SmsCampaignResponse, status_code=status.HTTP_201_CREATED)

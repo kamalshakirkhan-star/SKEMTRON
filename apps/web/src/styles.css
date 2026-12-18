@@ -1755,6 +1755,418 @@ input, select, button {
   }
 }
 
+.reconciliation-module {
+  display: grid;
+  gap: 16px;
+}
+
+.reconciliation-module-tabs {
+  display: flex;
+  gap: 8px;
+  border-bottom: 1px solid #dce8e2;
+}
+
+.reconciliation-module-tabs button {
+  padding: 10px 16px;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  border-radius: 8px 8px 0 0;
+  color: #526a60;
+  background: transparent;
+  font-weight: 700;
+}
+
+.reconciliation-module-tabs button.active {
+  border-bottom-color: #168a78;
+  color: #155a52;
+  background: #edf7f3;
+}
+
+.monthly-reconciliation {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+.monthly-reconciliation-header,
+.monthly-history-controls,
+.monthly-sheet-toolbar,
+.monthly-section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.monthly-reconciliation-header h2,
+.monthly-entry-section h3,
+.monthly-summary-section h3 {
+  margin: 0;
+}
+
+.monthly-reconciliation-header p,
+.monthly-empty-sheet p {
+  margin: 6px 0 0;
+  color: #668076;
+}
+
+.monthly-period-controls,
+.monthly-export-controls {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.monthly-period-controls label,
+.monthly-export-controls label,
+.monthly-history-controls label {
+  display: grid;
+  gap: 5px;
+  color: #526a60;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.monthly-period-controls select,
+.monthly-period-controls input,
+.monthly-export-controls select,
+.monthly-export-controls input,
+.monthly-history-controls select {
+  min-height: 38px;
+  padding: 7px 10px;
+  border: 1px solid #cadbd2;
+  border-radius: 8px;
+  color: #203a31;
+  background: #fff;
+}
+
+.monthly-period-controls input {
+  width: 100px;
+}
+
+.monthly-history-controls {
+  padding: 12px 14px;
+  border: 1px solid #e1ebe6;
+  border-radius: 10px;
+  background: #fbfdfc;
+}
+
+.monthly-history-controls label {
+  width: min(100%, 400px);
+}
+
+.monthly-history-controls span,
+.monthly-section-heading span,
+.monthly-save-status {
+  color: #668076;
+  font-size: 12px;
+}
+
+.monthly-empty-sheet,
+.monthly-entry-section,
+.monthly-summary-section {
+  padding: 16px;
+  border: 1px solid #e1ebe6;
+  border-radius: 12px;
+  background: #fff;
+}
+
+.monthly-empty-sheet h3 {
+  margin: 0;
+}
+
+.monthly-empty-sheet button,
+.monthly-export-controls button,
+.monthly-period-controls button {
+  min-height: 38px;
+  padding: 8px 13px;
+  border: 1px solid #168a78;
+  border-radius: 8px;
+  color: #fff;
+  background: #168a78;
+  font-weight: 700;
+}
+
+.monthly-export-controls button.secondary-button,
+.monthly-period-controls button.secondary-button {
+  color: #155a52;
+  background: #edf7f3;
+}
+
+.monthly-export-controls button:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+
+.monthly-reconciliation-message {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid #e6b8ad;
+  border-radius: 8px;
+  color: #8d3022;
+  background: #fff6f3;
+}
+
+.monthly-reconciliation-status {
+  color: #668076;
+}
+
+.monthly-table-scroll {
+  overflow: auto;
+  margin-top: 12px;
+}
+
+.monthly-reconciliation-table {
+  width: 100%;
+  min-width: 860px;
+  border-collapse: collapse;
+  color: #263d34;
+  font-size: 13px;
+}
+
+.monthly-reconciliation-table th,
+.monthly-reconciliation-table td {
+  padding: 8px 10px;
+  border: 1px solid #dbe6e0;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.monthly-reconciliation-table thead th {
+  color: #35584c;
+  background: #edf7f3;
+  text-align: center;
+}
+
+.monthly-reconciliation-table tbody th {
+  width: 48px;
+  text-align: center;
+}
+
+.monthly-reconciliation-table input {
+  width: 112px;
+  min-height: 34px;
+  padding: 6px 8px;
+  border: 1px solid #cadbd2;
+  border-radius: 6px;
+  text-align: right;
+}
+
+.monthly-reconciliation-table input[aria-invalid="true"] {
+  border-color: #bc4e3a;
+  background: #fff8f6;
+}
+
+.monthly-calculated-value {
+  min-width: 112px;
+  font-variant-numeric: tabular-nums;
+}
+
+.monthly-row-invalid > th {
+  color: #8d3022;
+}
+
+.monthly-row-error td {
+  color: #8d3022;
+  background: #fff6f3;
+  text-align: left;
+  white-space: normal;
+}
+
+.monthly-row-error button,
+.monthly-clear-button {
+  margin-left: 8px;
+  padding: 4px 8px;
+  border: 1px solid #cadbd2;
+  border-radius: 6px;
+  color: #155a52;
+  background: #fff;
+}
+
+.monthly-clear-button {
+  margin: 0;
+  font-size: 11px;
+}
+
+.monthly-summary-section h3 {
+  margin-bottom: 12px;
+}
+
+.monthly-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+}
+
+.monthly-summary-grid article {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid #e1ebe6;
+  border-radius: 9px;
+  background: #fbfdfc;
+}
+
+.monthly-summary-grid span {
+  color: #668076;
+  font-size: 12px;
+}
+
+.monthly-summary-grid strong {
+  color: #155a52;
+  font-size: 18px;
+  font-variant-numeric: tabular-nums;
+}
+
+.monthly-summary-warning {
+  margin: 10px 0 0;
+  color: #8d3022;
+}
+
+.monthly-print-heading,
+.monthly-print-timestamp,
+.monthly-signatures {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .monthly-reconciliation-header,
+  .monthly-history-controls,
+  .monthly-sheet-toolbar,
+  .monthly-section-heading {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .monthly-period-controls,
+  .monthly-export-controls {
+    align-items: stretch;
+  }
+
+  .monthly-period-controls > *,
+  .monthly-export-controls > * {
+    flex: 1 1 130px;
+  }
+}
+
+@media print {
+  @page monthly-reconciliation {
+    size: landscape;
+    margin: 12mm;
+  }
+
+  .reconciliation-print-area {
+    page: monthly-reconciliation;
+  }
+
+  .reconciliation-print-area,
+  .reconciliation-print-area * {
+    visibility: visible !important;
+  }
+
+  .reconciliation-print-area {
+    position: absolute !important;
+    inset: 0 !important;
+    width: 100% !important;
+    padding: 0 !important;
+    color: #000 !important;
+    background: #fff !important;
+    font-family: "Times New Roman", Times, serif !important;
+  }
+
+  .reconciliation-print-area .reconciliation-no-print,
+  .reconciliation-print-area .monthly-reconciliation-message,
+  .reconciliation-print-area .monthly-summary-warning,
+  .reconciliation-print-area .monthly-row-error,
+  .reconciliation-print-area .print-hidden {
+    display: none !important;
+  }
+
+  .monthly-print-heading {
+    display: block;
+    margin-bottom: 12px;
+    text-align: center;
+    font-family: "Times New Roman", Times, serif;
+  }
+
+  .monthly-print-heading h1 {
+    margin: 0 0 4px;
+    font-size: 16pt;
+  }
+
+  .monthly-print-heading p {
+    margin: 0;
+    font-size: 11pt;
+  }
+
+  .monthly-reconciliation-table {
+    min-width: 0;
+    font-family: "Times New Roman", Times, serif;
+    font-size: 9pt;
+  }
+
+  .monthly-reconciliation-table th,
+  .monthly-reconciliation-table td {
+    padding: 4px 6px;
+    border: 1px solid #555 !important;
+    color: #000 !important;
+    background: #fff !important;
+  }
+
+  .monthly-reconciliation-table input {
+    width: auto;
+    min-height: 0;
+    padding: 0;
+    border: 0;
+    color: #000;
+    background: transparent;
+    font: inherit;
+  }
+
+  .monthly-summary-grid {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .monthly-summary-grid article {
+    padding: 7px;
+    border: 1px solid #555;
+    border-radius: 0;
+    color: #000;
+    background: #fff;
+  }
+
+  .monthly-summary-grid span,
+  .monthly-summary-grid strong {
+    color: #000;
+    font-family: "Times New Roman", Times, serif;
+  }
+
+  .monthly-summary-grid strong {
+    font-size: 11pt;
+  }
+
+  .monthly-reconciliation.print-summary-only .monthly-entry-section {
+    display: none !important;
+  }
+
+  .monthly-print-timestamp,
+  .monthly-signatures {
+    display: block;
+    color: #000;
+    font-family: "Times New Roman", Times, serif;
+    font-size: 9pt;
+  }
+
+  .monthly-signatures {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 18px;
+  }
+}
+
 .autocomplete-input {
   position: relative;
   display: grid;

@@ -3,13 +3,51 @@ from datetime import datetime, time, timezone
 from io import BytesIO
 from zoneinfo import ZoneInfo
 
+import pytest
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 from reportlab.pdfgen import canvas
 
 from app.database import SessionLocal
 from app.main import app, extract_invoice_text
-from app.models import CashSession, Sale
+from app.models import (
+    CashSession,
+    MonthlyReconciliationEntry,
+    MonthlyReconciliationSheet,
+    Sale,
+)
+
+
+@pytest.fixture
+def empty_reconciliation_year():
+    with SessionLocal() as db:
+        used_years = {
+            row[0] for row in db.query(MonthlyReconciliationSheet.year).distinct().all()
+        }
+        year = next(
+            candidate
+            for candidate in range(1900, 2199)
+            if candidate not in used_years
+            and candidate + 1 not in used_years
+            and (candidate + 1) % 4 == 0
+            and ((candidate + 1) % 100 != 0 or (candidate + 1) % 400 == 0)
+        )
+    yield year
+    with SessionLocal() as db:
+        sheet_ids = [
+            row[0]
+            for row in db.query(MonthlyReconciliationSheet.id)
+            .filter(MonthlyReconciliationSheet.year.in_([year, year + 1]))
+            .all()
+        ]
+        if sheet_ids:
+            db.query(MonthlyReconciliationEntry).filter(
+                MonthlyReconciliationEntry.sheet_id.in_(sheet_ids)
+            ).delete(synchronize_session=False)
+            db.query(MonthlyReconciliationSheet).filter(
+                MonthlyReconciliationSheet.id.in_(sheet_ids)
+            ).delete(synchronize_session=False)
+            db.commit()
 
 
 def test_reconciliation_summarizes_sales_and_calculates_balances():
@@ -119,3 +157,165 @@ def test_pdf_invoice_ocr_extracts_text_from_each_page(tmp_path, monkeypatch):
     monkeypatch.setattr("app.main.pytesseract.image_to_string", lambda image: "recognized invoice")
 
     assert extract_invoice_text(str(pdf_path)) == "recognized invoice\nrecognized invoice"
+
+
+def test_monthly_reconciliation_calculates_and_recalculates_saved_balances(
+    empty_reconciliation_year,
+):
+    client = TestClient(app)
+    year = empty_reconciliation_year
+    created = client.post(
+        "/api/reconciliation/monthly",
+        json={"year": year, "month": 1},
+    )
+    assert created.status_code == 201
+    assert created.json()["month_days"] == 31
+    assert client.post(
+        "/api/reconciliation/monthly",
+        json={"year": year, "month": 1},
+    ).status_code == 409
+
+    for day, amounts in enumerate(
+        (
+            (100000, 30000, 10000),
+            (150000, 50000, 20000),
+            (200000, 70000, 30000),
+        ),
+        start=1,
+    ):
+        response = client.put(
+            f"/api/reconciliation/monthly/{year}/1/entries/{day}",
+            json={
+                "total_sale_minor": amounts[0],
+                "atm_sale_minor": amounts[1],
+                "expense_minor": amounts[2],
+            },
+        )
+        assert response.status_code == 200
+
+    sheet = client.get(f"/api/reconciliation/monthly/{year}/1").json()
+    assert [
+        (entry["daily_balance_minor"], entry["cumulative_balance_minor"])
+        for entry in sheet["entries"]
+    ] == [(60000, 60000), (80000, 140000), (100000, 240000)]
+    assert sheet["total_monthly_sales_minor"] == 450000
+    assert sheet["total_monthly_atm_sales_minor"] == 150000
+    assert sheet["total_monthly_expenses_minor"] == 60000
+    assert sheet["total_daily_balances_minor"] == 240000
+    assert sheet["final_cumulative_balance_minor"] == 240000
+
+    edited = client.put(
+        f"/api/reconciliation/monthly/{year}/1/entries/1",
+        json={
+            "total_sale_minor": 110000,
+            "atm_sale_minor": 30000,
+            "expense_minor": 10000,
+        },
+    )
+    assert edited.status_code == 200
+    assert [
+        entry["cumulative_balance_minor"] for entry in edited.json()["entries"]
+    ] == [70000, 150000, 250000]
+
+    reopened = client.get(f"/api/reconciliation/monthly/{year}/1")
+    assert reopened.status_code == 200
+    assert reopened.json()["final_cumulative_balance_minor"] == 250000
+    assert client.delete(
+        f"/api/reconciliation/monthly/{year}/1/entries/2"
+    ).status_code == 204
+    after_delete = client.get(f"/api/reconciliation/monthly/{year}/1").json()
+    assert [entry["day"] for entry in after_delete["entries"]] == [1, 3]
+    assert after_delete["entries"][-1]["cumulative_balance_minor"] == 170000
+    assert after_delete["total_daily_balances_minor"] == 170000
+
+
+def test_monthly_reconciliation_validates_cash_and_calendar_days(empty_reconciliation_year):
+    client = TestClient(app)
+    year = empty_reconciliation_year
+    for month, expected_days in ((1, 31), (2, 28), (4, 30)):
+        response = client.post(
+            "/api/reconciliation/monthly",
+            json={"year": year, "month": month},
+        )
+        assert response.status_code == 201
+        assert response.json()["month_days"] == expected_days
+    leap_created = client.post(
+        "/api/reconciliation/monthly",
+        json={"year": year + 1, "month": 2},
+    )
+    assert leap_created.status_code == 201
+    assert leap_created.json()["month_days"] == 29
+
+    invalid_atm = client.put(
+        f"/api/reconciliation/monthly/{year}/1/entries/1",
+        json={"total_sale_minor": 10000, "atm_sale_minor": 10001, "expense_minor": 0},
+    )
+    assert invalid_atm.status_code == 422
+    invalid_expense = client.put(
+        f"/api/reconciliation/monthly/{year}/1/entries/1",
+        json={"total_sale_minor": 10000, "atm_sale_minor": 3000, "expense_minor": 7001},
+    )
+    assert invalid_expense.status_code == 422
+    assert client.put(
+        f"/api/reconciliation/monthly/{year}/2/entries/29",
+        json={"total_sale_minor": 10000, "atm_sale_minor": 0, "expense_minor": 0},
+    ).status_code == 422
+    assert client.put(
+        f"/api/reconciliation/monthly/{year}/1/entries/32",
+        json={"total_sale_minor": 10000, "atm_sale_minor": 0, "expense_minor": 0},
+    ).status_code == 422
+
+
+def test_monthly_reconciliation_exports_selected_days_and_summary(empty_reconciliation_year):
+    client = TestClient(app)
+    year = empty_reconciliation_year
+    assert client.post(
+        "/api/reconciliation/monthly",
+        json={"year": year, "month": 3},
+    ).status_code == 201
+    client.put(
+        f"/api/reconciliation/monthly/{year}/3/entries/1",
+        json={"total_sale_minor": 10000, "atm_sale_minor": 3000, "expense_minor": 1000},
+    )
+    client.put(
+        f"/api/reconciliation/monthly/{year}/3/entries/2",
+        json={"total_sale_minor": 20000, "atm_sale_minor": 5000, "expense_minor": 2000},
+    )
+
+    excel = client.get(
+        f"/api/reconciliation/monthly/{year}/3/export.xlsx",
+        params={"from_day": 2, "to_day": 2},
+    )
+    assert excel.status_code == 200
+    worksheet = load_workbook(BytesIO(excel.content), data_only=True).active
+    assert worksheet["A1"].value == "MONTHLY SALES RECONCILIATION"
+    assert worksheet["A6"].value == 2
+    assert worksheet["B6"].value == 200
+    assert worksheet["F6"].value == 190
+    assert worksheet["B6"].number_format == "#,##0.00"
+    assert worksheet["B6"].font.name == "Times New Roman"
+    assert "Scope: Selected day: 2" in worksheet["A3"].value
+    assert worksheet["A8"].value == "MONTHLY FINANCIAL SUMMARY"
+
+    summary = client.get(
+        f"/api/reconciliation/monthly/{year}/3/export.xlsx",
+        params={"summary_only": "true"},
+    )
+    summary_sheet = load_workbook(BytesIO(summary.content), data_only=True).active
+    assert summary_sheet["A6"].value == "MONTHLY FINANCIAL SUMMARY"
+    assert summary_sheet["E7"].value == 300
+
+    pdf = client.get(
+        f"/api/reconciliation/monthly/{year}/3/export.pdf",
+        params={"from_day": 1, "to_day": 2},
+    )
+    assert pdf.status_code == 200
+    assert pdf.content.startswith(b"%PDF")
+    assert client.get(
+        f"/api/reconciliation/monthly/{year}/3/export.pdf",
+        params={"from_day": 32, "to_day": 32},
+    ).status_code == 422
+    assert client.get(
+        f"/api/reconciliation/monthly/{year}/3/export.xlsx",
+        params={"from_day": 3, "to_day": 2},
+    ).status_code == 422

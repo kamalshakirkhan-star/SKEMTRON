@@ -5,6 +5,13 @@ test("key modules fit desktop and responsive window widths", async ({ page }) =>
   await page.route("**/api/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
     let payload: unknown = [];
+    if (/^\/api\/reconciliation\/monthly\/\d+\/\d+$/.test(path)) {
+      return route.fulfill({
+        status: 404,
+        contentType: "application/json",
+        body: JSON.stringify({ detail: "Monthly reconciliation sheet not found" }),
+      });
+    }
     if (path.endsWith("/health")) payload = { status: "ok" };
     if (path.endsWith("/supplier-payments")) {
       payload = { totals: { paid_minor: 0, outstanding_minor: 0 }, suppliers: [] };
@@ -61,6 +68,7 @@ test("key modules fit desktop and responsive window widths", async ({ page }) =>
     if (path.endsWith("/cash-close/summary")) {
       payload = { cash_minor: 0, atm_minor: 0, credit_minor: 0, total_sale_minor: 0 };
     }
+    if (path === "/api/reconciliation/monthly") payload = [];
     return route.fulfill({
       status: 200,
       contentType: "application/json",

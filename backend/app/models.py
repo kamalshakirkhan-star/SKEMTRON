@@ -2,6 +2,7 @@ import uuid
 from datetime import date, datetime
 
 from sqlalchemy import (
+    CheckConstraint,
     Date,
     DateTime,
     ForeignKey,
@@ -431,6 +432,49 @@ class CashSession(Base, TimestampMixin):
     expense_description: Mapped[str | None] = mapped_column(String(500))
     atm_balance_minor: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     status: Mapped[str] = mapped_column(String(20), nullable=False)
+
+
+class MonthlyReconciliationSheet(Base, TimestampMixin):
+    __tablename__ = "monthly_reconciliation_sheets"
+    __table_args__ = (
+        UniqueConstraint("year", "month", name="uq_reconciliation_sheet_year_month"),
+        CheckConstraint("year BETWEEN 1900 AND 2200", name="ck_reconciliation_sheet_year"),
+        CheckConstraint("month BETWEEN 1 AND 12", name="ck_reconciliation_sheet_month"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(uuid_type(), primary_key=True, default=uuid.uuid4)
+    year: Mapped[int] = mapped_column(Integer, nullable=False)
+    month: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class MonthlyReconciliationEntry(Base, TimestampMixin):
+    __tablename__ = "monthly_reconciliation_entries"
+    __table_args__ = (
+        UniqueConstraint("sheet_id", "day", name="uq_reconciliation_entry_sheet_day"),
+        CheckConstraint("day BETWEEN 1 AND 31", name="ck_reconciliation_entry_day"),
+        CheckConstraint("total_sale_minor >= 0", name="ck_reconciliation_total_nonnegative"),
+        CheckConstraint("atm_sale_minor >= 0", name="ck_reconciliation_atm_nonnegative"),
+        CheckConstraint("expense_minor >= 0", name="ck_reconciliation_expense_nonnegative"),
+        CheckConstraint(
+            "atm_sale_minor <= total_sale_minor",
+            name="ck_reconciliation_atm_not_over_sales",
+        ),
+        CheckConstraint(
+            "expense_minor <= total_sale_minor - atm_sale_minor",
+            name="ck_reconciliation_expense_within_cash",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(uuid_type(), primary_key=True, default=uuid.uuid4)
+    sheet_id: Mapped[uuid.UUID] = mapped_column(
+        uuid_type(),
+        ForeignKey("monthly_reconciliation_sheets.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    day: Mapped[int] = mapped_column(Integer, nullable=False)
+    total_sale_minor: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    atm_sale_minor: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    expense_minor: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
 
 class CardTransaction(Base, TimestampMixin):
